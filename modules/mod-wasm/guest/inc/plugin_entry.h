@@ -17,11 +17,14 @@
 
 namespace aerospike::wasm {
 
+// Structured failure returned by guest entry handlers and forwarded to `host.result_error`.
+// Note: `RunEntry()` normalizes `status == PluginStatus::kOk` to `PluginStatus::kDomainError`.
 struct PluginError {
-    PluginStatus status = PluginStatus::kDomainError;
-    std::string message;
+    PluginStatus status = PluginStatus::kDomainError;  // Non-`kOk` status returned by the entry export.
+    std::string message;  // UTF-8 diagnostic sent best-effort via `host.result_error` (host truncates to 1024 B).
 };
 
+// Return type of record UDF entry handlers: either a wire-serializable `Value` or a `PluginError`.
 using PluginResult = std::expected<Value, PluginError>;
 
 namespace detail {
@@ -38,6 +41,14 @@ template <HostBridge Host>
 
 }  // namespace detail
 
+// Executes a guest entry handler against a wire-encoded argument span:
+// 1. Decodes `raw_args` (an empty span maps to an empty `ValueList`; a non-empty span must decode
+//    to a root `ValueTag::kList`, else returns `kDecodeError` or `kInvalidArgs`).
+// 2. Invokes `fn(args)`. On `PluginError`, returns its status (remapping `kOk` to `kDomainError`).
+// 3. Encodes the returned `Value` (`kEncodeError` on failure) and delivers it via
+//    `host.SetResultRaw()` (`kHostError` on failure), returning `PluginStatus::kOk` on success.
+// On every error path, diagnostic delivery via `host.SetError()` is best-effort (failures such as
+// invalid UTF-8 or oversized diagnostics are ignored).
 template <HostBridge Host, typename Fn>
     requires std::invocable<Fn, const ValueList&> && std::same_as<std::invoke_result_t<Fn, const ValueList&>, PluginResult>
 [[nodiscard]] auto RunEntry(Host& host, std::span<const std::byte> raw_args, Fn&& fn) noexcept -> PluginStatus {
@@ -77,6 +88,9 @@ template <HostBridge Host, typename Fn>
     return PluginStatus::kOk;
 }
 
+// Validates `(args_ptr, args_len)` against guest linear memory with `MakeSpan()` and delegates to
+// `RunEntry()`. On `MakeSpan()` failure, sends the diagnostic message via `host.SetError()`
+// (ignoring any `SetError()` failure) and returns `PluginStatus::kAbiError`.
 template <HostBridge Host, typename Fn>
     requires std::invocable<Fn, const ValueList&> && std::same_as<std::invoke_result_t<Fn, const ValueList&>, PluginResult>
 [[nodiscard]] auto RunEntryRaw(Host& host, const std::byte* args_ptr, std::size_t args_len, Fn&& fn) noexcept -> PluginStatus {
