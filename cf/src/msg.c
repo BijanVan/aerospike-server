@@ -775,7 +775,7 @@ msg_msgpack_list_set_buf(msg* m, int field_id, const cf_vector* v)
 {
 	msg_field* mf = &m->f[field_id];
 	uint32_t count = cf_vector_size(v);
-	uint32_t a_sz = as_pack_list_header_get_size(count);
+	uint64_t a_sz = as_pack_list_header_get_size(count);
 
 	mf_destroy(mf);
 
@@ -790,8 +790,11 @@ msg_msgpack_list_set_buf(msg* m, int field_id, const cf_vector* v)
 		}
 	}
 
-	mf->field_sz = a_sz;
-	mf->u.any_buf = cf_malloc(a_sz);
+	cf_assert(a_sz <= (uint64_t)INT32_MAX, CF_MSG,
+			"msgpack list size %lu exceeds INT32_MAX", a_sz);
+
+	mf->field_sz = (uint32_t)a_sz;
+	mf->u.any_buf = cf_malloc((size_t)a_sz);
 
 	as_packer pk = {
 		.buffer = mf->u.any_buf,

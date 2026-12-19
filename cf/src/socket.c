@@ -32,6 +32,7 @@
 #include <linux/if.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -48,6 +49,7 @@
 
 #include "aerospike/as_atomic.h"
 #include "citrusleaf/alloc.h"
+#include "citrusleaf/cf_clock.h"
 #include "citrusleaf/cf_digest.h"
 
 #include "cf_thread.h"
@@ -1199,16 +1201,85 @@ cf_socket_recv_msg(cf_socket* sock, struct msghdr* m, int32_t flags)
 	return res;
 }
 
-static uint16_t
-socket_wait(const cf_socket* sock, uint16_t events, int32_t timeout)
+#define CF_SOCKET_CANCEL_POLL_MS 10
+
+static inline int32_t
+compute_deadline_wait_ms(int32_t timeout, uint64_t deadline_ns, bool* expired)
 {
-	cf_detail(CF_SOCKET, "Waiting for events 0x%x on FD %d with timeout %d",
-			events, sock->fd, timeout);
+	*expired = false;
+
+	if (deadline_ns == 0) {
+		return timeout;
+	}
+
+	uint64_t now = cf_getns();
+
+	if (now >= deadline_ns) {
+		*expired = true;
+		return 0;
+	}
+
+	uint64_t rem_ns = deadline_ns - now;
+	uint64_t rem_ms =
+			(rem_ns / 1000000ULL) + ((rem_ns % 1000000ULL) != 0 ? 1ULL : 0ULL);
+
+	int32_t clamped =
+			(rem_ms > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)rem_ms;
+
+	if (timeout <= 0 || clamped < timeout) {
+		return clamped;
+	}
+
+	return timeout;
+}
+
+static uint16_t
+socket_wait_ex(const cf_socket* sock, uint16_t events, int32_t timeout,
+		uint64_t deadline_ns, bool (*is_cancelled)(void*), void* cancel_udata,
+		bool* cancelled)
+{
+	if (cancelled != NULL) {
+		*cancelled = false;
+	}
+
+	uint64_t eff_deadline_ns = deadline_ns;
+
+	if (timeout > 0) {
+		uint64_t now = cf_getns();
+		uint64_t rel_ns = (uint64_t)timeout * 1000000ULL;
+		uint64_t rel_deadline =
+				(UINT64_MAX - now > rel_ns) ? (now + rel_ns) : UINT64_MAX;
+
+		if (eff_deadline_ns == 0 || rel_deadline < eff_deadline_ns) {
+			eff_deadline_ns = rel_deadline;
+		}
+	}
 
 	struct pollfd pfd = { .fd = sock->fd, .events = events | POLLRDHUP };
 
 	while (true) {
-		int32_t count = poll(&pfd, 1, timeout);
+		if (is_cancelled != NULL && is_cancelled(cancel_udata)) {
+			if (cancelled != NULL) {
+				*cancelled = true;
+			}
+			return 0;
+		}
+
+		bool expired = false;
+		int32_t poll_ms = compute_deadline_wait_ms(
+				eff_deadline_ns == 0 ? timeout : INT32_MAX, eff_deadline_ns,
+				&expired);
+
+		if (expired) {
+			return 0;
+		}
+
+		if (is_cancelled != NULL &&
+				(poll_ms < 0 || poll_ms > CF_SOCKET_CANCEL_POLL_MS)) {
+			poll_ms = CF_SOCKET_CANCEL_POLL_MS;
+		}
+
+		int32_t count = poll(&pfd, 1, poll_ms);
 
 		if (count < 0) {
 			if (errno == EINTR) {
@@ -1226,6 +1297,11 @@ socket_wait(const cf_socket* sock, uint16_t events, int32_t timeout)
 		}
 
 		if (count == 0) {
+			if (is_cancelled != NULL &&
+					(eff_deadline_ns == 0 || cf_getns() < eff_deadline_ns)) {
+				continue;
+			}
+
 			cf_detail(CF_SOCKET, "Timeout while waiting on FD %d", sock->fd);
 			return 0;
 		}
@@ -1235,23 +1311,55 @@ socket_wait(const cf_socket* sock, uint16_t events, int32_t timeout)
 	}
 }
 
+static uint16_t
+socket_wait(const cf_socket* sock, uint16_t events, int32_t timeout)
+{
+	return socket_wait_ex(sock, events, timeout, 0, NULL, NULL, NULL);
+}
+
 static int32_t
 do_try_send_all(cf_socket* sock, const void* buffp, size_t size, int32_t flags,
-		int32_t timeout)
+		int32_t timeout, uint64_t deadline_ns, bool (*is_cancelled)(void*),
+		void* cancel_udata)
 {
 	uint8_t* buff = (uint8_t*)buffp;
 	cf_detail(CF_SOCKET, "Blocking send on FD %d, size = %zu", sock->fd, size);
 	size_t off = 0;
 
 	while (off < size) {
+		if (is_cancelled != NULL && is_cancelled(cancel_udata)) {
+			errno = ECANCELED;
+			return -1;
+		}
+
+		if (deadline_ns != 0 && cf_getns() >= deadline_ns) {
+			return off;
+		}
+
 		ssize_t count = cf_socket_send(sock, buff + off, size - off, flags);
 
 		if (count < 0) {
 			if (errno == EAGAIN) {
 				cf_debug(CF_SOCKET, "FD %d is blocking", sock->fd);
 
-				if (timeout != 0) {
-					uint16_t events = socket_wait(sock, POLLOUT, timeout);
+				bool expired = false;
+				int32_t wait_ms = compute_deadline_wait_ms(timeout, deadline_ns,
+						&expired);
+
+				if (expired) {
+					return off;
+				}
+
+				if (wait_ms != 0) {
+					bool cancelled = false;
+					uint16_t events = socket_wait_ex(sock, POLLOUT, wait_ms,
+							deadline_ns, is_cancelled, cancel_udata,
+							&cancelled);
+
+					if (cancelled) {
+						errno = ECANCELED;
+						return -1;
+					}
 
 					if (events == POLLOUT) {
 						cf_debug(CF_SOCKET, "FD %d can write", sock->fd);
@@ -1288,16 +1396,32 @@ do_try_send_all(cf_socket* sock, const void* buffp, size_t size, int32_t flags,
 }
 
 int32_t
-cf_socket_send_all(cf_socket* sock, const void* buff, size_t size,
-		int32_t flags, int32_t timeout)
+cf_socket_send_all_ex(cf_socket* sock, const void* buff, size_t size,
+		int32_t flags, int32_t timeout, uint64_t deadline_ns,
+		bool (*is_cancelled)(void*), void* cancel_udata)
 {
 	int32_t res;
 
+	if (is_cancelled != NULL && is_cancelled(cancel_udata)) {
+		errno = ECANCELED;
+		return -1;
+	}
+
 	if (sock->ssl) {
-		res = tls_socket_send(sock, buff, size, flags, timeout);
+		bool expired = false;
+		int32_t wait_ms =
+				compute_deadline_wait_ms(timeout, deadline_ns, &expired);
+
+		if (expired) {
+			errno = ETIMEDOUT;
+			return -1;
+		}
+
+		res = tls_socket_send(sock, buff, size, flags, wait_ms);
 	}
 	else {
-		res = do_try_send_all(sock, buff, size, flags, timeout);
+		res = do_try_send_all(sock, buff, size, flags, timeout, deadline_ns,
+				is_cancelled, cancel_udata);
 	}
 
 	if (res < 0) {
@@ -1311,6 +1435,22 @@ cf_socket_send_all(cf_socket* sock, const void* buff, size_t size,
 	}
 
 	return 0;
+}
+
+int32_t
+cf_socket_send_all_deadline(cf_socket* sock, const void* buff, size_t size,
+		int32_t flags, int32_t timeout, uint64_t deadline_ns)
+{
+	return cf_socket_send_all_ex(sock, buff, size, flags, timeout, deadline_ns,
+			NULL, NULL);
+}
+
+int32_t
+cf_socket_send_all(cf_socket* sock, const void* buff, size_t size,
+		int32_t flags, int32_t timeout)
+{
+	return cf_socket_send_all_ex(sock, buff, size, flags, timeout, 0, NULL,
+			NULL);
 }
 
 int32_t
@@ -1329,7 +1469,7 @@ cf_socket_try_send_all(cf_socket* sock, const void* buff, size_t size,
 		return res;
 	}
 
-	return do_try_send_all(sock, buff, size, flags, 0);
+	return do_try_send_all(sock, buff, size, flags, 0, 0, NULL, NULL);
 }
 
 static int32_t

@@ -215,6 +215,9 @@
         "udf": {
           "$ref": "#/definitions/log-level"
         },
+        "wasm": {
+          "$ref": "#/definitions/log-level"
+        },
         "xdr": {
           "$ref": "#/definitions/log-level"
         },
@@ -3925,6 +3928,109 @@
           "type": "string",
           "default": "/opt/aerospike/usr/udf/lua",
           "description": "",
+          "dynamic": false,
+          "enterpriseOnly": false
+        }
+      }
+    },
+    "mod-wasm": {
+      "type": "object",
+      "additionalProperties": false,
+      "enterpriseOnly": false,
+      "properties": {
+        "max-module-bytes": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 268435456 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "unit"],
+              "properties": {
+                "value": { "type": "integer", "minimum": 1 },
+                "unit": { "type": "string" }
+              },
+              "oneOf": [
+                { "properties": { "unit": { "enum": ["k", "K"] }, "value": { "minimum": 1, "maximum": 268435 } } },
+                { "properties": { "unit": { "enum": ["m", "M"] }, "value": { "minimum": 1, "maximum": 268 } } },
+                { "properties": { "unit": { "enum": ["ki", "Ki"] }, "value": { "minimum": 1, "maximum": 262144 } } },
+                { "properties": { "unit": { "enum": ["mi", "Mi"] }, "value": { "minimum": 1, "maximum": 256 } } }
+              ]
+            }
+          ],
+          "default": 16777216,
+          "description": "Maximum allowed size in bytes of a compiled WebAssembly UDF module.",
+          "dynamic": false,
+          "enterpriseOnly": false
+        },
+        "slot-memory-limit": {
+          "oneOf": [
+            { "type": "integer", "minimum": 65536, "maximum": 4294967296 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "unit"],
+              "properties": {
+                "value": { "type": "integer", "minimum": 1 },
+                "unit": { "type": "string" }
+              },
+              "oneOf": [
+                { "properties": { "unit": { "enum": ["k", "K"] }, "value": { "minimum": 66, "maximum": 4294967 } } },
+                { "properties": { "unit": { "enum": ["m", "M"] }, "value": { "minimum": 1, "maximum": 4294 } } },
+                { "properties": { "unit": { "enum": ["g", "G"] }, "value": { "minimum": 1, "maximum": 4 } } },
+                { "properties": { "unit": { "enum": ["ki", "Ki"] }, "value": { "minimum": 64, "maximum": 4194304 } } },
+                { "properties": { "unit": { "enum": ["mi", "Mi"] }, "value": { "minimum": 1, "maximum": 4096 } } },
+                { "properties": { "unit": { "enum": ["gi", "Gi"] }, "value": { "minimum": 1, "maximum": 4 } } }
+              ]
+            }
+          ],
+          "default": 67108864,
+          "description": "Maximum linear memory limit in bytes per WebAssembly UDF slot.",
+          "dynamic": false,
+          "enterpriseOnly": false
+        },
+        "memory-budget": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0, "maximum": 1099511627776 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "unit"],
+              "properties": {
+                "value": { "type": "integer", "minimum": 0 },
+                "unit": { "type": "string" }
+              },
+              "oneOf": [
+                { "properties": { "unit": { "enum": ["k", "K"] }, "value": { "maximum": 1099511627 } } },
+                { "properties": { "unit": { "enum": ["m", "M"] }, "value": { "maximum": 1099511 } } },
+                { "properties": { "unit": { "enum": ["g", "G"] }, "value": { "maximum": 1099 } } },
+                { "properties": { "unit": { "enum": ["t", "T"] }, "value": { "maximum": 1 } } },
+                { "properties": { "unit": { "enum": ["ki", "Ki"] }, "value": { "maximum": 1073741824 } } },
+                { "properties": { "unit": { "enum": ["mi", "Mi"] }, "value": { "maximum": 1048576 } } },
+                { "properties": { "unit": { "enum": ["gi", "Gi"] }, "value": { "maximum": 1024 } } },
+                { "properties": { "unit": { "enum": ["ti", "Ti"] }, "value": { "maximum": 1 } } }
+              ]
+            }
+          ],
+          "default": 0,
+          "description": "Global reserved memory budget in bytes across all live WebAssembly UDF slots (0 disables the cap).",
+          "dynamic": false,
+          "enterpriseOnly": false
+        },
+        "max-modules": {
+          "type": "integer",
+          "default": 64,
+          "minimum": 1,
+          "maximum": 65536,
+          "description": "Maximum number of registered WebAssembly UDF modules.",
+          "dynamic": false,
+          "enterpriseOnly": false
+        },
+        "tick": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Epoch preemption tick interval in milliseconds.",
           "dynamic": false,
           "enterpriseOnly": false
         }

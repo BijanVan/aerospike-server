@@ -73,6 +73,18 @@ typedef void (*as_smd_set_fn)(bool result, void* udata);
 // Used by many SMD modules to format keys.
 #define TOK_DELIMITER ('|')
 
+// Authoritative aggregate value-byte cap for AS_SMD_MODULE_UDF admission on
+// the principal node; AS_SMD_UDF_MAX_PACK_VALUE_BYTES leaves headroom for
+// multi-partition cluster merges while staying well below INT32_MAX in msg.c.
+#define AS_SMD_UDF_MAX_TOTAL_VALUE_BYTES (512ULL * 1024 * 1024)
+#define AS_SMD_UDF_MAX_PACK_VALUE_BYTES (1536ULL * 1024 * 1024)
+
+typedef enum {
+	AS_SMD_SET_OK = 0,
+	AS_SMD_SET_TIMEOUT = 1,
+	AS_SMD_SET_REJECTED = 2,
+} as_smd_set_status;
+
 //==========================================================
 // Public API.
 //
@@ -86,6 +98,8 @@ void as_smd_set(as_smd_id id, const char* key, const char* value,
 		as_smd_set_fn set_cb, void* udata, uint64_t timeout);
 bool as_smd_set_blocking(as_smd_id id, const char* key, const char* value,
 		uint64_t timeout);
+as_smd_set_status as_smd_set_blocking_ex(as_smd_id id, const char* key,
+		const char* value, uint64_t timeout);
 void as_smd_get_all(as_smd_id id, as_smd_get_all_fn cb, void* udata);
 void as_smd_get_info(cf_dyn_buf* db);
 

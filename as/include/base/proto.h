@@ -743,6 +743,11 @@ int as_msg_send_ops_reply(struct as_file_handle_s* fd_h, const cf_dyn_buf* db,
 bool as_msg_send_fin(cf_socket* sock, uint32_t result_code);
 size_t as_msg_send_fin_timeout(cf_socket* sock, uint32_t result_code,
 		int32_t timeout);
+size_t as_msg_send_fin_deadline(cf_socket* sock, uint32_t result_code,
+		int32_t timeout, uint64_t deadline_ns);
+size_t as_msg_send_fin_ex(cf_socket* sock, uint32_t result_code,
+		int32_t timeout, uint64_t deadline_ns, bool (*is_cancelled)(void*),
+		void* cancel_udata);
 
 static inline bool
 as_proto_is_valid_type(const as_proto* proto)

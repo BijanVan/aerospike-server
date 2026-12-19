@@ -43,7 +43,7 @@ lib: aslibs
 	$(MAKE) -C as $@ STATIC_LIB=1 OS=$(OS)
 
 .PHONY: aslibs
-aslibs: targetdirs version $(JANSSON)/Makefile $(JEMALLOC)/Makefile $(LIBBACKTRACE)/Makefile s2lib jsonlib jsonschema yamlcpp
+aslibs: targetdirs version $(JANSSON)/Makefile $(JEMALLOC)/Makefile $(LIBBACKTRACE)/Makefile s2lib jsonlib jsonschema yamlcpp modwasm
 	$(MAKE) -C $(JANSSON)
 	$(MAKE) -C $(JEMALLOC)
 	$(MAKE) -C $(LIBBACKTRACE)
@@ -95,6 +95,18 @@ yamlcpp:
 		-DCMAKE_INSTALL_PREFIX=$(YAML_CPP_PATH)/installation
 	$(MAKE) -C $(YAML_CPP_PATH)/build
 
+PIXI ?= $(shell command -v pixi 2>/dev/null || echo $(HOME)/.pixi/bin/pixi)
+
+.PHONY: modwasm
+modwasm: targetdirs
+	$(PIXI) run --manifest-path $(MOD_WASM)/pixi.toml build
+	mkdir -p $(MOD_WASM_STAGE_LIB)
+	cp -L $(MOD_WASM_ENV_LIB)/libwasmtime.so $(MOD_WASM_STAGE_LIB)/libwasmtime.so.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libwasmtime.so.tmp $(MOD_WASM_STAGE_LIB)/libwasmtime.so
+	cp -L $(MOD_WASM_ENV_LIB)/libstdc++.so.6 $(MOD_WASM_STAGE_LIB)/libstdc++.so.6.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libstdc++.so.6.tmp $(MOD_WASM_STAGE_LIB)/libstdc++.so.6
+	ln -sfn libstdc++.so.6 $(MOD_WASM_STAGE_LIB)/libstdc++.so
+	cp -L $(MOD_WASM_ENV_LIB)/libgcc_s.so.1 $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1.tmp $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1
+	cp $(MOD_WASM_ENV_LIB)/libgcc_s.so $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp $(MOD_WASM_STAGE_LIB)/libgcc_s.so
+
 .PHONY: targetdirs
 targetdirs:
 	mkdir -p $(GEN_DIR) $(LIBRARY_DIR) $(BIN_DIR)
@@ -141,6 +153,7 @@ cleanmodules:
 		$(MAKE) -C $(LIBBACKTRACE) distclean; \
 	fi
 	$(MAKE) -C $(MOD_LUA) COMMON=$(COMMON) LUAMOD=$(LUAMOD) clean
+	$(RM) -rf $(MOD_WASM)/build
 	$(RM) -rf $(ABSL)/build $(ABSL)/installation # ABSL default clean leaves files in build directory
 	$(RM) -rf $(S2)/build # S2 default clean leaves files in build directory
 

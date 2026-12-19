@@ -1,0 +1,45 @@
+schema_version: 1
+
+context:
+  version: "35.0"
+  major: ${{ version | split('.') | first }}
+  llvm_major: 23
+
+package:
+  name: wasi-sdk
+  version: ${{ version }}
+
+source:
+  - url: https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${{ major }}/wasi-sysroot-${{ version }}%2Bm.tar.gz
+    sha256: 44eae14c5093874a6f1166107a78ee07422dfd054ba9be3d13763852eab2b3e5
+    target_directory: wasi-sysroot
+  - url: https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${{ major }}/libclang_rt-${{ version }}%2Bm.tar.gz
+    sha256: 3c0d73943ef0404621f9ed15fde5d954f3b984c594bf8e8ba30c15633501fd85
+    target_directory: libclang_rt
+
+build:
+  noarch: generic
+  script: |
+    set -euo pipefail
+
+    mkdir -p "$PREFIX/share/wasi-sysroot"
+    cp -RP wasi-sysroot/. "$PREFIX/share/wasi-sysroot/"
+
+    mkdir -p "$PREFIX/lib/clang/${{ llvm_major }}/lib"
+    cp -RP libclang_rt/. "$PREFIX/lib/clang/${{ llvm_major }}/lib/"
+
+    mkdir -p "$PREFIX/share/cmake/Platform"
+    cp "$RECIPE_DIR/wasi-sdk-p1.cmake" "$PREFIX/share/cmake/wasi-sdk-p1.cmake"
+    cp "$RECIPE_DIR"/Platform/*.cmake "$PREFIX/share/cmake/Platform/"
+
+requirements:
+  run:
+    - clangxx >=${{ llvm_major }},<${{ llvm_major + 1 }}
+    - lld >=${{ llvm_major }},<${{ llvm_major + 1 }}
+    - llvm-tools >=${{ llvm_major }},<${{ llvm_major + 1 }}
+
+about:
+  homepage: https://github.com/WebAssembly/wasi-sdk
+  repository: https://github.com/WebAssembly/wasi-sdk
+  license: Apache-2.0 WITH LLVM-exception AND MIT
+  summary: Prebuilt WASI sysroot, compiler-rt builtins, and CMake toolchain for conda-forge LLVM ${{ llvm_major }}

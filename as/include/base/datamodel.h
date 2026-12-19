@@ -305,6 +305,9 @@ bool as_geojson_parse(const struct as_namespace_s* ns, const char* json,
 bool as_geojson_to_particle(const char* json, uint32_t jlen, as_particle** pp);
 bool as_bin_cdt_context_geojson_parse(as_bin* b);
 
+// hll:
+bool as_hll_is_valid(const uint8_t* data, uint32_t size);
+
 // list:
 void as_bin_particle_list_get_packed_val(const as_bin* b,
 		struct cdt_payload_s* packed);

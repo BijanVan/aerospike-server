@@ -1,0 +1,147 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  -clang-analyzer-fuchsia.*,
+  -clang-analyzer-osx.*,
+  -clang-analyzer-optin.osx.*,
+  -clang-analyzer-webkit.*,
+  concurrency-*,
+  cppcoreguidelines-*,
+  -cppcoreguidelines-avoid-const-or-ref-data-members,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-non-private-member-variables-in-classes,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-use-default-member-init,
+  google-explicit-constructor,
+  hicpp-multiway-paths-covered,
+  hicpp-signed-bitwise,
+  llvm-namespace-comment,
+  misc-*,
+  modernize-*,
+  performance-*,
+  portability-*,
+  -portability-avoid-pragma-once,
+  readability-*,
+  -readability-identifier-length
+
+# Alias deduplications (primary checks remain ENABLED via readability-*, misc-*, modernize-*):
+#   -cppcoreguidelines-avoid-magic-numbers                   -> readability-magic-numbers
+#   -cppcoreguidelines-non-private-member-variables-in-classes -> misc-non-private-member-variables-in-classes
+#   -cppcoreguidelines-use-default-member-init               -> modernize-use-default-member-init
+#
+# Conceptual exclusions:
+#   -cppcoreguidelines-avoid-const-or-ref-data-members:
+#       Fights intentionally immovable P2300 operation states and invariant-enforcing views/proxies.
+#   -cppcoreguidelines-owning-memory:
+#       Requires gsl::owner<T> annotations everywhere; produces false positives without GSL.
+#   -portability-avoid-pragma-once:
+#       #pragma once is universally supported on Linux GCC/Clang for C++23/26.
+#   -readability-identifier-length:
+#       Rejects concise, clear scope-bound names (i, j, x, y, it, fd, ec, fn).
+
+WarningsAsErrors: >
+  bugprone-dangling-handle,
+  bugprone-infinite-loop,
+  bugprone-unchecked-optional-access,
+  bugprone-use-after-move,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  clang-analyzer-unix.*,
+  concurrency-*,
+  cppcoreguidelines-missing-std-forward,
+  cppcoreguidelines-rvalue-reference-param-not-moved,
+  hicpp-signed-bitwise,
+  performance-noexcept-*
+
+HeaderFilterRegex: '(^|/)modules/mod-wasm/'
+ExcludeHeaderFilterRegex: '(^|/)(build|\.pixi|external|third_party)/'
+SystemHeaders: false
+FormatStyle: file
+UseColor: true
+InheritParentConfig: false
+
+CheckOptions:
+  # Correctness & concurrency
+  bugprone-easily-swappable-parameters.IgnoredParameterNames: '"";iterator;Iterator;begin;Begin;end;End;first;First;last;Last;lhs;LHS;rhs;RHS;bin;value;name_space;set;message;operation'
+  concurrency-mt-unsafe.FunctionSet: glibc
+
+  # Semantics, modernization & performance
+  cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor: true
+  cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted: true
+  misc-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic: true
+  modernize-loop-convert.MinConfidence: reasonable
+  modernize-use-default-member-init.UseAssignment: true
+  performance-move-const-arg.CheckTriviallyCopyableMove: false
+
+  # Readability & complexity
+  readability-function-cognitive-complexity.Threshold: 25
+  readability-function-cognitive-complexity.IgnoreMacros: true
+  readability-implicit-bool-conversion.AllowPointerConditions: true
+  readability-implicit-bool-conversion.AllowIntegerConditions: false
+  readability-magic-numbers.IgnoredIntegerValues: '0;1;2;-1;100'
+  readability-magic-numbers.IgnorePowersOf2IntegerValues: true
+  readability-magic-numbers.IgnoreBitFieldsWidths: true
+  readability-magic-numbers.IgnoreAllFloatingPointValues: false
+
+  # Naming conventions
+  readability-identifier-naming.NamespaceCase: lower_case
+
+  readability-identifier-naming.ClassCase: CamelCase
+  readability-identifier-naming.StructCase: CamelCase
+  readability-identifier-naming.UnionCase: CamelCase
+  readability-identifier-naming.EnumCase: CamelCase
+  readability-identifier-naming.ConceptCase: CamelCase
+  readability-identifier-naming.TypeAliasCase: CamelCase
+  readability-identifier-naming.TypedefCase: CamelCase
+
+  readability-identifier-naming.FunctionCase: CamelCase
+  readability-identifier-naming.MethodCase: CamelCase
+
+  readability-identifier-naming.VariableCase: lower_case
+  readability-identifier-naming.ParameterCase: lower_case
+  readability-identifier-naming.ValueTemplateParameterCase: lower_case
+
+  # Non-static data members, by access level
+  readability-identifier-naming.PrivateMemberCase: lower_case
+  readability-identifier-naming.PrivateMemberSuffix: '_'
+  readability-identifier-naming.ProtectedMemberCase: lower_case
+  readability-identifier-naming.ProtectedMemberSuffix: '_'
+  readability-identifier-naming.PublicMemberCase: lower_case
+
+  # Static class data members
+  readability-identifier-naming.ClassMemberCase: lower_case
+  readability-identifier-naming.ClassMemberSuffix: '_'
+
+  # Constants & constexpr values
+  readability-identifier-naming.EnumConstantCase: CamelCase
+  readability-identifier-naming.EnumConstantPrefix: 'k'
+  readability-identifier-naming.ScopedEnumConstantCase: CamelCase
+  readability-identifier-naming.ScopedEnumConstantPrefix: 'k'
+
+  readability-identifier-naming.ClassConstantCase: CamelCase
+  readability-identifier-naming.ClassConstantPrefix: 'k'
+  readability-identifier-naming.ClassConstexprCase: CamelCase
+  readability-identifier-naming.ClassConstexprPrefix: 'k'
+  readability-identifier-naming.StaticConstantCase: CamelCase
+  readability-identifier-naming.StaticConstantPrefix: 'k'
+  readability-identifier-naming.StaticConstexprVariableCase: CamelCase
+  readability-identifier-naming.StaticConstexprVariablePrefix: 'k'
+  readability-identifier-naming.GlobalConstantCase: CamelCase
+  readability-identifier-naming.GlobalConstantPrefix: 'k'
+  readability-identifier-naming.GlobalConstexprVariableCase: CamelCase
+  readability-identifier-naming.GlobalConstexprVariablePrefix: 'k'
+
+  readability-identifier-naming.TypeTemplateParameterCase: CamelCase
+  readability-identifier-naming.TemplateTemplateParameterCase: CamelCase
+  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
+
+  # Standard library, ranges, formatter, coroutine, and C++26 P2300 (std::execution) protocols
+  readability-identifier-naming.FunctionIgnoredRegexp: '^(swap|begin|end|cbegin|cend|rbegin|rend|size|ssize|empty|data|get|hash_value|tag_invoke|get_completion_signatures|get_env|get_domain|get_allocator|get_stop_token|get_scheduler|get_start_scheduler|get_completion_scheduler|get_delegation_scheduler|get_forward_progress_guarantee|get_await_completion_adaptor|connect|start|set_value|set_error|set_stopped|transform_sender|transform_env|apply_sender)$'
+  readability-identifier-naming.MethodIgnoredRegexp: '^(await_ready|await_suspend|await_resume|await_transform|initial_suspend|final_suspend|get_return_object|get_return_object_on_allocation_failure|return_value|return_void|yield_value|unhandled_exception|message|begin|end|cbegin|cend|rbegin|rend|size|ssize|empty|data|swap|parse|format|get|query|allocate|deallocate|get_completion_signatures|get_env|get_domain|get_allocator|get_stop_token|get_scheduler|get_start_scheduler|get_completion_scheduler|get_delegation_scheduler|get_forward_progress_guarantee|get_await_completion_adaptor|schedule|now|schedule_after|schedule_at|connect|start|set_value|set_error|set_stopped|transform_sender|transform_env|apply_sender|stop_possible|stop_requested)$'
+  readability-identifier-naming.ClassIgnoredRegexp: '^promise_type$'
+  readability-identifier-naming.StructIgnoredRegexp: '^promise_type$'
+  readability-identifier-naming.TypeAliasIgnoredRegexp: '^(promise_type|handle_type|sender_concept|operation_state_concept|receiver_concept|scheduler_concept|completion_signatures|env_type|callback_type|default_domain|start_scheduler_type|value_type|difference_type|size_type|reference|const_reference|pointer|const_pointer|iterator|const_iterator|iterator_category|iterator_concept|element_type|allocator_type|is_transparent)$'
+...

@@ -207,6 +207,10 @@ static void handle_mod_lua(void* target, const FieldDescriptor& desc,
 static void handle_mod_lua_user_path(void* target, const FieldDescriptor& desc,
 		const nlohmann::json& value);
 
+// mod-wasm field handlers
+static void handle_mod_wasm(void* target, const FieldDescriptor& desc,
+		const nlohmann::json& value);
+
 // namespace field handlers
 static void handle_namespaces(void* target, const FieldDescriptor& desc,
 		const nlohmann::json& value);
@@ -371,6 +375,7 @@ static void apply_namespace_set(const std::string& name,
 		{"/xdr", NO_OFFSET, handle_xdr, EnterpriseOnly{}}, // enterprise-only
 		{"/namespaces", NO_OFFSET, handle_namespaces},
 		{"/mod-lua", NO_OFFSET, handle_mod_lua},
+		{"/mod-wasm", NO_OFFSET, handle_mod_wasm},
 		{"/security", NO_OFFSET, handle_security, EnterpriseOnly{}}, // enterprise-only
 		{"/logging", NO_OFFSET, handle_logging},
 	};
@@ -533,6 +538,15 @@ static void apply_namespace_set(const std::string& name,
 		{"/allow-unsafe-lua", offsetof(as_config, mod_lua.unsafe_lua_disabled), apply_inverted_bool_field},
 		{"/cache-enabled", offsetof(as_config, mod_lua.cache_enabled), apply_bool_field},
 		{"/user-path", NO_OFFSET, handle_mod_lua_user_path},
+	};
+
+	// Mod-wasm field descriptors /mod-wasm
+	static const std::vector<FieldDescriptor> MOD_WASM_FIELD_DESCRIPTORS = {
+		{"/max-module-bytes", offsetof(as_config, mod_wasm.max_module_bytes), apply_uint64_field, UnitType::SIZE_U64},
+		{"/slot-memory-limit", offsetof(as_config, mod_wasm.slot_memory_limit), apply_uint64_field, UnitType::SIZE_U64},
+		{"/memory-budget", offsetof(as_config, mod_wasm.memory_budget), apply_uint64_field, UnitType::SIZE_U64},
+		{"/max-modules", offsetof(as_config, mod_wasm.max_modules), apply_uint32_field},
+		{"/tick", offsetof(as_config, mod_wasm.tick_ms), apply_uint32_field},
 	};
 
 	// Namespace field descriptors /namespaces
@@ -806,6 +820,7 @@ static void apply_namespace_set(const std::string& name,
 		{"/contexts/truncate", NO_OFFSET, handle_logging_context_level},
 		{"/contexts/tsvc", NO_OFFSET, handle_logging_context_level},
 		{"/contexts/udf", NO_OFFSET, handle_logging_context_level},
+		{"/contexts/wasm", NO_OFFSET, handle_logging_context_level},
 		{"/contexts/xdr", NO_OFFSET, handle_logging_context_level},
 		{"/contexts/xdr-client", NO_OFFSET, handle_logging_context_level},
 		{"/contexts/masking", NO_OFFSET, handle_logging_context_level},
@@ -1131,6 +1146,22 @@ handle_mod_lua_user_path(void* target, const FieldDescriptor& desc,
 	}
 
 	strcpy(config->mod_lua.user_path, str_val.c_str());
+}
+
+//------------------------------------------------
+// Mod Wasm Handlers.
+//
+
+static void
+handle_mod_wasm(void* target, const FieldDescriptor& desc,
+		const nlohmann::json& value)
+{
+	(void)desc;
+	as_config* config = static_cast<as_config*>(target);
+
+	for (const auto& field : MOD_WASM_FIELD_DESCRIPTORS) {
+		apply_field(config, value, field);
+	}
 }
 
 //------------------------------------------------

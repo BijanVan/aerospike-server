@@ -78,6 +78,7 @@ static cf_mutex g_set_cfg_lock = CF_MUTEX_INIT;
 static void cfg_get_service(cf_dyn_buf* db);
 static void cfg_get_network(cf_dyn_buf* db);
 static void cfg_get_namespace(const as_namespace* ns, cf_dyn_buf* db);
+static void cfg_get_mod_wasm(cf_dyn_buf* db);
 
 // cfg_get_* helpers.
 static const char* auto_pin_string(void);
@@ -143,6 +144,9 @@ as_cfg_info_cmd_get_config_with_params(as_info_cmd_args* args)
 	}
 	else if (strcmp(context, "xdr") == 0) {
 		as_xdr_get_config(params, db);
+	}
+	else if (strcmp(context, "mod-wasm") == 0) {
+		cfg_get_mod_wasm(db);
 	}
 	else {
 		as_info_respond_error(db, AS_ERR_PARAMETER, "invalid context");
@@ -210,6 +214,18 @@ as_cfg_info_cmd_set_config(as_info_cmd_args* args)
 //==========================================================
 // Local helpers - command get-config helpers.
 //
+
+static void
+cfg_get_mod_wasm(cf_dyn_buf* db)
+{
+	info_append_uint64(db, "max-module-bytes",
+			g_config.mod_wasm.max_module_bytes);
+	info_append_uint64(db, "slot-memory-limit",
+			g_config.mod_wasm.slot_memory_limit);
+	info_append_uint64(db, "memory-budget", g_config.mod_wasm.memory_budget);
+	info_append_uint32(db, "max-modules", g_config.mod_wasm.max_modules);
+	info_append_uint32(db, "tick", g_config.mod_wasm.tick_ms);
+}
 
 static void
 cfg_get_service(cf_dyn_buf* db)

@@ -1,0 +1,72 @@
+[workspace]
+name = "mod-wasm"
+version = "0.1.0"
+description = "Aerospike WebAssembly UDF engine (C++23 + Wasmtime + WASI SDK)"
+channels = ["https://prefix.dev/conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+preview = ["pixi-build"]
+
+[workspace.dependencies]
+catch2 = ">=3.16"
+catch2-wasi = { path = "packages/catch2-wasi" }
+cmake = ">=4.4"
+lld = ">=23,<24"
+ninja = "*"
+pixi-build-rattler-build = ">=0.4"
+pkg-config = "*"
+wasi-sdk = { path = "packages/wasi-sdk" }
+wasmtime = { path = "packages/wasmtime" }
+
+[environments]
+default = ["build", "deps"]
+
+[feature.build.dependencies]
+cmake = ">=4.4"
+lld = ">=23,<24"
+ninja = "*"
+pkg-config = "*"
+
+[feature.build.target.linux-64.dependencies]
+gxx = ">=16,<17"
+
+[feature.build.target.linux-64.activation.env]
+CC = "$CONDA_PREFIX/bin/gcc"
+CXX = "$CONDA_PREFIX/bin/g++"
+
+[feature.build.target.linux-aarch64.dependencies]
+gxx = ">=16,<17"
+
+[feature.build.target.linux-aarch64.activation.env]
+CC = "$CONDA_PREFIX/bin/gcc"
+CXX = "$CONDA_PREFIX/bin/g++"
+
+[feature.build.target.osx-arm64.dependencies]
+clangxx = ">=23,<24"
+
+[feature.build.target.osx-arm64.activation.env]
+CC = "$CONDA_PREFIX/bin/clang"
+CXX = "$CONDA_PREFIX/bin/clang++"
+
+[feature.build.activation.env]
+CMAKE_PREFIX_PATH = "$CONDA_PREFIX"
+PKG_CONFIG_PATH = "$CONDA_PREFIX/lib/pkgconfig"
+
+[feature.deps.dependencies]
+catch2 = { workspace = true }
+catch2-wasi = { workspace = true }
+wasi-sdk = { workspace = true }
+wasmtime = { workspace = true }
+
+[feature.build.tasks.configure]
+args = [{ arg = "preset", default = "default" }]
+cmd = "cmake --preset {{ preset }}"
+
+[feature.build.tasks.build]
+args = [{ arg = "preset", default = "default" }]
+cmd = "cmake --build --preset {{ preset }}"
+depends-on = [{ task = "configure", args = ["{{ preset }}"] }]
+
+[feature.build.tasks.test]
+args = [{ arg = "preset", default = "default" }]
+cmd = "ctest --preset {{ preset }}"
+depends-on = [{ task = "build", args = ["{{ preset }}"] }]

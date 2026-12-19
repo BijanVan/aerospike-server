@@ -53,6 +53,7 @@
 #include "base/datamodel.h"
 #include "base/exp.h"
 #include "base/index.h"
+#include "base/mod_wasm.h"
 #include "base/proto.h"
 #include "base/transaction.h"
 #include "base/transaction_policy.h"
@@ -130,7 +131,8 @@ static void udf_timeout_cb(rw_request* rw);
 static transaction_status udf_master(rw_request* rw, as_transaction* tr);
 static udf_optype udf_master_apply(udf_call* call, rw_request* rw);
 static uint8_t open_existing_record(udf_record* urecord);
-static int udf_apply_record(udf_call* call, as_rec* rec, as_result* result);
+static int udf_apply_record(udf_call* call, as_rec* rec, as_result* result,
+		bool is_wasm, uint8_t* wasm_err_code);
 static bool udf_timer_timedout(const as_timer* timer);
 static uint64_t udf_timer_timeslice(const as_timer* timer);
 static uint8_t udf_master_write(udf_record* urecord, rw_request* rw);
@@ -140,9 +142,9 @@ static void udf_master_failed(udf_record* urecord, as_rec* urec,
 static void udf_master_done(udf_record* urecord, as_rec* urec,
 		as_result* result, cf_dyn_buf* db);
 
-static void update_lua_failure_stats(const as_transaction* tr, as_namespace* ns,
-		const as_result* result);
-static void update_lua_success_stats(const as_transaction* tr, as_namespace* ns,
+static void update_udf_failure_stats(const as_transaction* tr, as_namespace* ns,
+		const as_result* result, bool is_wasm);
+static void update_udf_success_stats(const as_transaction* tr, as_namespace* ns,
 		udf_optype op);
 
 static void process_failure(as_transaction* tr, bool had_updates,
@@ -268,6 +270,7 @@ void
 as_udf_init()
 {
 	as_module_configure(&mod_lua, &g_config.mod_lua);
+	as_module_configure(&mod_wasm, &g_config.mod_wasm);
 	as_log_set_callback(log_callback);
 	udf_cask_init();
 	as_aerospike_init(&g_as_aerospike, NULL, &udf_aerospike_hooks);
@@ -632,7 +635,9 @@ send_udf_response(as_transaction* tr, cf_dyn_buf* db)
 					mrt_read_fill_version(&v, tr));
 		}
 		BENCHMARK_NEXT_DATA_POINT(tr, udf, response);
-		HIST_ACTIVATE_INSERT_DATA_POINT(tr, udf_hist);
+		if (tr->result_code != AS_ERR_TIMEOUT) {
+			HIST_ACTIVATE_INSERT_DATA_POINT(tr, udf_hist);
+		}
 		client_udf_update_stats(tr->rsv.ns, tr->result_code);
 		break;
 	case FROM_PROXY:
@@ -665,7 +670,9 @@ send_udf_response(as_transaction* tr, cf_dyn_buf* db)
 			as_batch_add_ack(tr, mrt_read_fill_version(&v, tr));
 		}
 		BENCHMARK_NEXT_DATA_POINT(tr, batch_sub, response);
-		HIST_ACTIVATE_INSERT_DATA_POINT(tr, batch_sub_udf_hist);
+		if (tr->result_code != AS_ERR_TIMEOUT) {
+			HIST_ACTIVATE_INSERT_DATA_POINT(tr, batch_sub_udf_hist);
+		}
 		batch_sub_udf_update_stats(tr->rsv.ns, tr->result_code);
 		break;
 	case FROM_IUDF:
@@ -887,17 +894,25 @@ udf_master_apply(udf_call* call, rw_request* rw)
 	// Apply the UDF function.
 	//
 
+	// Resolve WASM-first: any stem held by mod_wasm (published or failed/stale)
+	// dispatches to mod_wasm and never falls through to mod_lua.
+	bool is_wasm = mod_wasm_has(call->def->filename);
+
 	// This as_rec needs to be in the heap - once passed into the lua scope it
 	// gets garbage collected later. Also, the destroy hook is set to NULL so
 	// garbage collection has nothing to do.
 	as_rec* urec = as_rec_new(&urecord, &udf_record_hooks);
 
-	as_val_reserve(urec); // for lua
+	if (! is_wasm) {
+		as_val_reserve(urec); // for lua (released by Lua userdata GC)
+	}
 
 	as_result result;
 	as_result_init(&result);
 
-	int apply_rv = udf_apply_record(call, urec, &result);
+	uint8_t wasm_err_code = AS_OK;
+	int apply_rv = udf_apply_record(call, urec, &result, is_wasm,
+			&wasm_err_code);
 
 	//------------------------------------------------------
 	// Handle UDF execution failures or update failures.
@@ -914,15 +929,19 @@ udf_master_apply(udf_call* call, rw_request* rw)
 		// Note - destroying result will free the string value.
 		result.value = as_string_toval(&stack_s);
 
-		update_lua_failure_stats(tr, ns, &result);
+		update_udf_failure_stats(tr, ns, &result, is_wasm);
 		udf_master_failed(&urecord, urec, &result, AS_ERR_UDF_EXECUTION, db);
 		return UDF_OPTYPE_NONE;
 	}
 
 	// If UDF environment setup succeeded, but as_result reports failure...
 	if (! result.is_success) {
-		update_lua_failure_stats(tr, ns, &result);
-		udf_master_failed(&urecord, urec, &result, AS_ERR_UDF_EXECUTION, db);
+		uint8_t err_code = (is_wasm && wasm_err_code != AS_OK)
+				? wasm_err_code
+				: AS_ERR_UDF_EXECUTION;
+
+		update_udf_failure_stats(tr, ns, &result, is_wasm);
+		udf_master_failed(&urecord, urec, &result, err_code, db);
 		return UDF_OPTYPE_NONE;
 	}
 
@@ -984,7 +1003,7 @@ udf_master_apply(udf_call* call, rw_request* rw)
 		udf_master_done(&urecord, urec, &result, db);
 	}
 
-	update_lua_success_stats(tr, ns, final_op);
+	update_udf_success_stats(tr, ns, final_op);
 
 	return final_op;
 }
@@ -1070,7 +1089,8 @@ open_existing_record(udf_record* urecord)
 }
 
 static int
-udf_apply_record(udf_call* call, as_rec* rec, as_result* result)
+udf_apply_record(udf_call* call, as_rec* rec, as_result* result, bool is_wasm,
+		uint8_t* wasm_err_code)
 {
 	// timedout callback gives no 'udata' per UDF - use thread-local.
 	g_end_ns = ((udf_record*)rec->data)->tr->end_time;
@@ -1084,6 +1104,12 @@ udf_apply_record(udf_call* call, as_rec* rec, as_result* result)
 	as_timer_init(&timer, NULL, &udf_timer_hooks);
 
 	as_udf_context ctx = { .as = &g_as_aerospike, .timer = &timer };
+
+	if (is_wasm) {
+		return mod_wasm_apply_record_ex(&ctx, call->def->filename,
+				call->def->function, rec, call->def->arglist, result,
+				wasm_err_code);
+	}
 
 	return as_module_apply_record(&mod_lua, &ctx, call->def->filename,
 			call->def->function, rec, call->def->arglist, result);
@@ -1329,8 +1355,8 @@ udf_master_done(udf_record* urecord, as_rec* urec, as_result* result,
 //
 
 static void
-update_lua_failure_stats(const as_transaction* tr, as_namespace* ns,
-		const as_result* result)
+update_udf_failure_stats(const as_transaction* tr, as_namespace* ns,
+		const as_result* result, bool is_wasm)
 {
 	char* val_str = NULL;
 
@@ -1338,7 +1364,7 @@ update_lua_failure_stats(const as_transaction* tr, as_namespace* ns,
 		val_str = as_val_tostring(result->value);
 	}
 
-	cf_warning(AS_UDF, "lua-error: result %s",
+	cf_warning(AS_UDF, "%s-error: result %s", is_wasm ? "wasm" : "lua",
 			val_str != NULL ? val_str : "<unexpected>");
 
 	if (val_str != NULL) {
@@ -1370,7 +1396,7 @@ update_lua_failure_stats(const as_transaction* tr, as_namespace* ns,
 }
 
 static void
-update_lua_success_stats(const as_transaction* tr, as_namespace* ns, udf_optype op)
+update_udf_success_stats(const as_transaction* tr, as_namespace* ns, udf_optype op)
 {
 	switch (tr->origin) {
 	case FROM_CLIENT:

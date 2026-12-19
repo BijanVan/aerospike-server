@@ -18,6 +18,7 @@ BASE_HEADERS += cfg_tree_handlers.hpp
 BASE_HEADERS += cfg_tree_wrapper.h
 BASE_HEADERS += datamodel.h
 BASE_HEADERS += masking.h
+BASE_HEADERS += mod_wasm.h
 BASE_HEADERS += exp.h
 BASE_HEADERS += expop.h
 BASE_HEADERS += features.h
@@ -63,6 +64,7 @@ BASE_SOURCES += expop.c
 BASE_SOURCES += health.c
 BASE_SOURCES += index.c
 BASE_SOURCES += json_init.c
+BASE_SOURCES += mod_wasm.c
 BASE_SOURCES += namespace.c
 BASE_SOURCES += nsup.c
 BASE_SOURCES += particle.c
@@ -258,6 +260,7 @@ INCLUDES += -I$(JANSSON)/src
 INCLUDES += -I$(JSON_PATH)/installation/include
 INCLUDES += -I$(JSON_SCHEMA_PATH)/installation/include
 INCLUDES += -I$(MOD_LUA)/target/$(PLATFORM)/include
+INCLUDES += -I$(MOD_WASM)/c_api/inc
 INCLUDES += -I$(S2)/src
 INCLUDES += -I$(YAML_CPP_PATH)/include
 AS_LIBRARIES += $(LIBRARY_DIR)/libcf.a
@@ -266,6 +269,7 @@ AS_LIBRARIES += $(JEMALLOC)/lib/libjemalloc.a
 AS_LIBRARIES += $(JSON_SCHEMA_PATH)/build/libnlohmann_json_schema_validator.a
 AS_LIBRARIES += $(LIBBACKTRACE)/.libs/libbacktrace.a
 AS_LIBRARIES += $(MOD_LUA)/target/$(PLATFORM)/lib/libmod_lua.a
+AS_LIBRARIES += $(MOD_WASM_BUILD_DIR)/lib/libmod_wasm.a
 AS_LIBRARIES += $(YAML_CPP_PATH)/build/libyaml-cpp.a
 
 ifeq ($(DOPROFILE),1)
@@ -280,7 +284,7 @@ else
   LIBRARIES += -L$(JANSSON)/src/.libs -ljansson
 endif
 
-LIBRARIES += $(shell curl-config --libs) -lstdc++
+LIBRARIES += $(shell curl-config --libs) -L$(MOD_WASM_STAGE_LIB) -Wl,--disable-new-dtags,-rpath,'$$ORIGIN/../lib/aerospike/mod-wasm' -lwasmtime -lstdc++
 
 AS_LIBRARIES += $(S2)/build/libs2.a
 AS_LIBRARIES += $(ABSL_LIB_DIR)/libabsl.a
@@ -342,4 +346,5 @@ $(OBJECT_DIR)/base/cfg_tree_handlers.o: CXXFLAGS += $(S2_WNO) -std=c++17 -D__STD
 $(OBJECT_DIR)/base/cfg_tree_handlers.o: CFLAGS := $(filter-out -std=gnu99,$(CFLAGS))
 
 # Embed schema file hash at compile time
+$(OBJECT_DIR)/base/as.o: $(SCHEMA_FILE)
 $(OBJECT_DIR)/base/as.o: CFLAGS += -DAS_SCHEMA_HASH="\"$(shell $(DEPTH)/build/gen_schema_hash $(SCHEMA_FILE))\""

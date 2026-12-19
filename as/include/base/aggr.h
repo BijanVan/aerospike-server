@@ -53,15 +53,20 @@ struct udf_record_s;
 //
 
 #define AS_AGGR_KEYS_PER_ARR 204
+// Distinct from AS_AGGR_OK (0), AS_AGGR_ERR (-1), and mod_lua return codes.
+#define AS_AGGR_TIMEOUT (-101)
 
 typedef struct {
 	as_stream_status (*ostream_write)(void*, struct as_val_s*);
 	bool (*pre_check)(void*, struct udf_record_s*);
+	bool (*is_abandoned)(void*);
+	uint64_t (*deadline_ns)(void*);
 } as_aggr_hooks;
 
 typedef struct {
 	udf_def def;
 	const as_aggr_hooks* aggr_hooks;
+	bool is_wasm;
 } as_aggr_call;
 
 typedef struct as_aggr_keys_arr_s {

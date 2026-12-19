@@ -66,6 +66,7 @@ void as_query_manager_add_job_thread(struct as_query_job_s* _job);
 void as_query_manager_add_max_job_threads(struct as_query_job_s* _job);
 void as_query_manager_finish_job(struct as_query_job_s* _job);
 void as_query_manager_abandon_job(struct as_query_job_s* _job, int reason);
+bool as_query_manager_try_abandon_job(struct as_query_job_s* _job, int reason);
 bool as_query_manager_abort_job(uint64_t trid);
 uint32_t as_query_manager_abort_all_jobs(void);
 void as_query_manager_limit_finished_jobs(void);

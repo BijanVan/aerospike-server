@@ -1,0 +1,69 @@
+schema_version: 1
+
+context:
+  version: "3.16.1"
+
+package:
+  name: catch2-wasi
+  version: ${{ version }}
+
+source:
+  url: https://github.com/catchorg/Catch2/archive/refs/tags/v${{ version }}.tar.gz
+  sha256: d16bd1b8b2364918bd472cb216394acb93bde6784890df0d91bccfb3f28d777d
+
+build:
+  noarch: generic
+  script: |
+    set -euo pipefail
+
+    unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
+    unset CMAKE_PREFIX_PATH CMAKE_TOOLCHAIN_FILE AR RANLIB LD SDKROOT MACOSX_DEPLOYMENT_TARGET
+
+    cmake -S "$SRC_DIR" -B "$SRC_DIR/build" -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE="$BUILD_PREFIX/share/cmake/wasi-sdk-p1.cmake" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX="$PREFIX/share/wasm32-wasip1" \
+      -DCMAKE_LINKER_TYPE=LLD \
+      -DCMAKE_CXX_STANDARD=23 \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DBUILD_TESTING=OFF \
+      -DCATCH_INSTALL_DOCS=OFF \
+      -DCATCH_INSTALL_EXTRAS=ON \
+      -DCATCH_CONFIG_NO_POSIX_SIGNALS=ON \
+      -DCATCH_CONFIG_NO_USE_ASYNC=ON \
+      -DCATCH_CONFIG_DISABLE_EXCEPTIONS=ON
+
+    cmake --build "$SRC_DIR/build" --parallel "${CPU_COUNT}"
+    cmake --install "$SRC_DIR/build"
+
+    # wasi-libc's __main_void references __main_argc_argv weakly, so wasm-ld skips
+    # catch_main.cpp.obj in libCatch2Main.a unless the symbol is retained explicitly.
+    cat <<'EOF' >> "$PREFIX/share/wasm32-wasip1/lib/cmake/Catch2/Catch2Config.cmake"
+
+    if(WASI AND TARGET Catch2::Catch2WithMain)
+      get_target_property(_catch2_wasi_link_opts Catch2::Catch2WithMain INTERFACE_LINK_OPTIONS)
+      if(NOT _catch2_wasi_link_opts OR NOT "LINKER:--undefined=__main_argc_argv" IN_LIST _catch2_wasi_link_opts)
+        set_property(TARGET Catch2::Catch2WithMain APPEND PROPERTY
+          INTERFACE_LINK_OPTIONS "LINKER:--undefined=__main_argc_argv"
+        )
+      endif()
+      unset(_catch2_wasi_link_opts)
+    endif()
+    EOF
+
+    sed -i.bak 's|^Libs: \(.*\)$|Libs: \1 -Wl,--undefined=__main_argc_argv|' \
+      "$PREFIX/share/wasm32-wasip1/share/pkgconfig/catch2-with-main.pc"
+    rm -f "$PREFIX/share/wasm32-wasip1/share/pkgconfig/catch2-with-main.pc.bak"
+
+requirements:
+  build:
+    - cmake >=4.4
+    - ninja
+    - wasi-sdk
+
+about:
+  homepage: https://github.com/catchorg/Catch2
+  repository: https://github.com/catchorg/Catch2
+  license: BSL-1.0
+  license_file: LICENSE.txt
+  summary: Catch2 v3 static library cross-compiled for wasm32-wasip1 with -fno-exceptions

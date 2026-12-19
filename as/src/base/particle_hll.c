@@ -415,21 +415,9 @@ static int
 hll_from_wire(as_particle_type wire_type, const uint8_t* wire_value,
 		uint32_t value_size, as_particle** pp)
 {
-	if (value_size < sizeof(hll_t)) {
-		cf_warning(AS_PARTICLE, "bad hll - error %u value size %u < %zu",
-				AS_ERR_PARAMETER, value_size, sizeof(hll_t));
-		return -AS_ERR_PARAMETER;
-	}
-
-	const hll_t* hll = (const hll_t*)wire_value;
-
-	if (! (hll->flags == 0 &&
-				validate_n_combined_bits(hll->n_index_bits, hll->n_minhash_bits) &&
-				verify_hll_sz(hll, value_size))) {
-		cf_warning(AS_PARTICLE,
-				"bad hll - error %u flags %x n_index_bits %u n_minhash_bits %u sz %u",
-				hll->flags, AS_ERR_PARAMETER, hll->n_index_bits,
-				hll->n_minhash_bits, value_size);
+	if (! as_hll_is_valid(wire_value, value_size)) {
+		cf_warning(AS_PARTICLE, "bad hll - error %u value size %u",
+				AS_ERR_PARAMETER, value_size);
 		return -AS_ERR_PARAMETER;
 	}
 
@@ -1537,6 +1525,20 @@ verify_hll_sz(const hll_t* hmh, uint32_t expected_sz)
 	}
 
 	return true;
+}
+
+bool
+as_hll_is_valid(const uint8_t* data, uint32_t size)
+{
+	if (data == NULL || size < sizeof(hll_t)) {
+		return false;
+	}
+
+	const hll_t* hll = (const hll_t*)data;
+
+	return hll->flags == 0 &&
+			validate_n_combined_bits(hll->n_index_bits, hll->n_minhash_bits) &&
+			verify_hll_sz(hll, size);
 }
 
 static uint32_t

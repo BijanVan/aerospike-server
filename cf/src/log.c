@@ -135,6 +135,7 @@ static const char* context_strings[] = {
 		"truncate",
 		"tsvc",
 		"udf",
+		"wasm",
 		"xdr",
 		"xdr-client",
 		"masking"

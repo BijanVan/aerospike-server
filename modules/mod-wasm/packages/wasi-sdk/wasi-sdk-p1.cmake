@@ -1,0 +1,43 @@
+if(NOT "${CMAKE_CURRENT_LIST_DIR}" IN_LIST CMAKE_MODULE_PATH)
+    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+endif()
+
+set(CMAKE_SYSTEM_NAME WASI)
+set(CMAKE_SYSTEM_VERSION 1)
+set(CMAKE_SYSTEM_PROCESSOR wasm32)
+
+set(_wasi_triple wasm32-wasip1)
+
+if(NOT WASI_SDK_PREFIX)
+    cmake_path(NORMAL_PATH CMAKE_CURRENT_LIST_DIR OUTPUT_VARIABLE _wasi_cmake_dir)
+    cmake_path(GET _wasi_cmake_dir PARENT_PATH _wasi_share_dir)
+    cmake_path(GET _wasi_share_dir PARENT_PATH WASI_SDK_PREFIX)
+endif()
+
+set(CMAKE_SYSROOT "${WASI_SDK_PREFIX}/share/wasi-sysroot")
+if(NOT "/" IN_LIST CMAKE_SYSTEM_PREFIX_PATH)
+    list(APPEND CMAKE_SYSTEM_PREFIX_PATH "/")
+endif()
+if(NOT "${WASI_SDK_PREFIX}/share/wasm32-wasip1" IN_LIST CMAKE_FIND_ROOT_PATH)
+    list(APPEND CMAKE_FIND_ROOT_PATH "${WASI_SDK_PREFIX}/share/wasm32-wasip1")
+endif()
+
+set(CMAKE_C_COMPILER "${WASI_SDK_PREFIX}/bin/clang")
+set(CMAKE_CXX_COMPILER "${WASI_SDK_PREFIX}/bin/clang++")
+set(CMAKE_ASM_COMPILER "${WASI_SDK_PREFIX}/bin/clang")
+set(CMAKE_AR "${WASI_SDK_PREFIX}/bin/llvm-ar")
+set(CMAKE_RANLIB "${WASI_SDK_PREFIX}/bin/llvm-ranlib")
+set(CMAKE_C_COMPILER_TARGET "${_wasi_triple}")
+set(CMAKE_CXX_COMPILER_TARGET "${_wasi_triple}")
+set(CMAKE_ASM_COMPILER_TARGET "${_wasi_triple}")
+set(CMAKE_C_LINKER_DEPFILE_SUPPORTED OFF)
+set(CMAKE_CXX_LINKER_DEPFILE_SUPPORTED OFF)
+
+if(NOT CMAKE_CXX_FLAGS_INIT MATCHES "(^| )-fno-exceptions( |$)")
+    string(APPEND CMAKE_CXX_FLAGS_INIT " -fno-exceptions")
+endif()
+
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)

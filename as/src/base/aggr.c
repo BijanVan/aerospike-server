@@ -34,6 +34,7 @@
 #include "log.h"
 
 #include "base/datamodel.h"
+#include "base/mod_wasm.h"
 #include "base/proto.h"
 #include "base/transaction.h"
 #include "base/udf_arglist.h"
@@ -243,6 +244,7 @@ as_aggr_process(as_namespace* ns, as_partition_reservation* rsv,
 	as_storage_rd rd;
 	bzero(&rd, sizeof(as_storage_rd));
 	as_transaction tr;
+	tr.end_time = 0;
 
 	udf_record urecord;
 	udf_record_init(&urecord);
@@ -281,9 +283,30 @@ as_aggr_process(as_namespace* ns, as_partition_reservation* rsv,
 
 	as_udf_context ctx = { .as = &as };
 
-	int ret = as_module_apply_stream(&mod_lua, &ctx, ag_call->def.filename,
-			ag_call->def.function, &istream, ag_call->def.arglist, &ostream,
-			ap_res);
+	int ret;
+
+	if (ag_call->is_wasm) {
+		uint8_t wasm_err_code = AS_OK;
+		bool (*is_abandoned)(void*) = (ag_call->aggr_hooks != NULL)
+				? ag_call->aggr_hooks->is_abandoned
+				: NULL;
+		uint64_t (*deadline_ns)(void*) = (ag_call->aggr_hooks != NULL)
+				? ag_call->aggr_hooks->deadline_ns
+				: NULL;
+
+		ret = mod_wasm_apply_stream_ex(&ctx, ag_call->def.filename,
+				ag_call->def.function, &istream, ag_call->def.arglist, &ostream,
+				is_abandoned, deadline_ns, udata, ap_res, &wasm_err_code);
+
+		if (ret != 0 && wasm_err_code == AS_ERR_TIMEOUT) {
+			ret = AS_AGGR_TIMEOUT;
+		}
+	}
+	else {
+		ret = as_module_apply_stream(&mod_lua, &ctx, ag_call->def.filename,
+				ag_call->def.function, &istream, ag_call->def.arglist, &ostream,
+				ap_res);
+	}
 
 	acleanup(&astate);
 	return ret;

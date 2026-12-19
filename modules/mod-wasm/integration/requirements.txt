@@ -1,0 +1,2 @@
+aerospike>=19.0,<20
+pytest>=8.0,<9

@@ -1,0 +1,11 @@
+---
+InheritParentConfig: true
+
+# Pure C99 ABI boundary (mod_wasm_runtime.h and c_header_compat_test.c):
+# C99 does not support C++ enum class or trailing return types, and Aerospike C
+# headers/symbols follow snake_case mod_wasm_* / MOD_WASM_* naming. All safety,
+# concurrency, bugprone, analyzer, and C++23 checks remain inherited for c_api/src/.
+Checks: >
+  -cppcoreguidelines-use-enum-class,
+  -modernize-use-trailing-return-type,
+  -readability-identifier-naming

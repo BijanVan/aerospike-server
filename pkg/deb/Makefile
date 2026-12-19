@@ -12,7 +12,7 @@ EXT ?=
 REV := $(shell $(DEPTH)/build/version -v)
 OS := $(shell $(DEPTH)/build/os_version)
 BUILD_NUMBER := $(shell $(DEPTH)/build/version -r)
-SIZE := $(shell du -k $(BIN_DIR)/asd | cut -f1)
+SIZE := $(shell du -sk $(BIN_DIR)/asd $(MOD_WASM_STAGE_LIB)/libwasmtime.so $(MOD_WASM_STAGE_LIB)/libstdc++.so.6 $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1 2>/dev/null | awk '{s+=$$1} END {print s+0}')
 DEPS =
 
 comma:= ,
@@ -44,6 +44,10 @@ dist:
 	install -pm 755 $(PKG)/deb/postinst.server $(BUILD_ROOT)/DEBIAN/postinst
 
 	install -pm 755 $(BIN_DIR)/asd $(BUILD_ROOT)/usr/bin/asd
+	install -d $(BUILD_ROOT)/usr/lib/aerospike/mod-wasm
+	install -pm 755 $(MOD_WASM_STAGE_LIB)/libwasmtime.so $(BUILD_ROOT)/usr/lib/aerospike/mod-wasm/libwasmtime.so
+	install -pm 755 $(MOD_WASM_STAGE_LIB)/libstdc++.so.6 $(BUILD_ROOT)/usr/lib/aerospike/mod-wasm/libstdc++.so.6
+	install -pm 755 $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1 $(BUILD_ROOT)/usr/lib/aerospike/mod-wasm/libgcc_s.so.1
 	install -pm 755 $(DEPTH)/tools/bin/asd-coldstart $(BUILD_ROOT)/usr/bin/asd-coldstart
 	install -pm 755 $(DEPTH)/as/etc/irqbalance-ban.sh $(BUILD_ROOT)/etc/aerospike/irqbalance-ban.sh
 	install -pm 644 $(DEPTH)/as/etc/aerospike.conf $(BUILD_ROOT)/etc/aerospike/aerospike.conf
@@ -64,6 +68,7 @@ endif
 	install -p -D -m 644 $(DEPTH)/as/etc/aerospike.service.d/* $(BUILD_ROOT)/etc/systemd/system/aerospike.service.d
 
 	install -d $(OPT_AS)/doc
+	install -pm 644 $(MOD_WASM)/.pixi/envs/default/share/licenses/libstdc++/RUNTIME.LIBRARY.EXCEPTION $(OPT_AS)/doc/GCC-RUNTIME-LIBRARY-EXCEPTION
 ifeq ($(EDITION),community)
 	install -pm 644 $(DEPTH)/LICENSE $(OPT_AS)/doc/LICENSE
 	install -pm 644 $(DEPTH)/LICENSE-AGPL $(OPT_AS)/doc

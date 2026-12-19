@@ -106,6 +106,8 @@ result_str(int result)
 		return "ok";
 	case AS_ERR_UNKNOWN:
 		return "abandoned-unknown";
+	case AS_ERR_TIMEOUT:
+		return "abandoned-timeout";
 	case AS_ERR_QUERY_ABORT:
 		return "user-aborted";
 	case AS_QUERY_RESPONSE_ERROR:
@@ -360,7 +362,7 @@ as_query_job_info(as_query_job* _job, cf_dyn_buf* db)
 
 	cf_dyn_buf_append_string(db, ":status=");
 	cf_dyn_buf_append_format(db, "%s(%s)", done ? "done" : "active",
-			result_str(_job->abandoned));
+			result_str(as_query_job_get_abandoned(_job)));
 
 	cf_dyn_buf_append_string(db, ":job-progress=");
 	cf_dyn_buf_append_format(db, "%.2f", progress_pct(_job));

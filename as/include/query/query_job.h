@@ -173,6 +173,12 @@ typedef struct as_query_job_s {
 // Public API.
 //
 
+static inline int
+as_query_job_get_abandoned(const as_query_job* _job)
+{
+	return __atomic_load_n(&_job->abandoned, __ATOMIC_ACQUIRE);
+}
+
 void as_query_job_init(as_query_job* _job, const as_query_vtable* vtable,
 		const struct as_transaction_s* tr, struct as_namespace_s* ns);
 void* as_query_job_run(void* pv_job);

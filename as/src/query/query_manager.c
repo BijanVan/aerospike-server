@@ -217,10 +217,18 @@ as_query_manager_finish_job(as_query_job* _job)
 	cf_mutex_unlock(&g_mgr.lock);
 }
 
+bool
+as_query_manager_try_abandon_job(as_query_job* _job, int reason)
+{
+	int expected = 0;
+	return __atomic_compare_exchange_n(&_job->abandoned, &expected, reason,
+			false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 void
 as_query_manager_abandon_job(as_query_job* _job, int reason)
 {
-	_job->abandoned = reason;
+	(void)as_query_manager_try_abandon_job(_job, reason);
 }
 
 bool
@@ -230,13 +238,14 @@ as_query_manager_abort_job(uint64_t trid)
 
 	as_query_job* _job = find_active(trid);
 
-	cf_mutex_unlock(&g_mgr.lock);
-
 	if (_job == NULL) {
+		cf_mutex_unlock(&g_mgr.lock);
 		return false;
 	}
 
-	_job->abandoned = AS_ERR_QUERY_ABORT;
+	(void)as_query_manager_try_abandon_job(_job, AS_ERR_QUERY_ABORT);
+
+	cf_mutex_unlock(&g_mgr.lock);
 
 	return true;
 }
@@ -358,7 +367,7 @@ abort_cb(void* buf, void* udata)
 
 	as_query_job* _job = *(as_query_job**)buf;
 
-	_job->abandoned = AS_ERR_QUERY_ABORT;
+	(void)as_query_manager_try_abandon_job(_job, AS_ERR_QUERY_ABORT);
 
 	return 0;
 }

@@ -75,6 +75,7 @@
 #include "base/health.h"
 #include "base/index.h"
 #include "base/masking.h"
+#include "base/mod_wasm.h"
 #include "base/mrt_monitor.h"
 #include "base/nsup.h"
 #include "base/proto.h"
@@ -476,6 +477,7 @@ static const as_info_cmd SPECS[] = {
 	{ .name="udf-remove",              .fn=udf_cask_info_remove,        .client_only=false, .ee_only=false, .perm=PERM_UDF_ADMIN      },
 	{ .name="user-agent-set",          .fn=cmd_user_agent_set,          .client_only=true,  .ee_only=false, .perm=PERM_NONE           },
 	{ .name="user-agents",             .fn=cmd_user_agents,             .client_only=true,  .ee_only=false, .perm=PERM_NONE           },
+	{ .name="wasm-modules",            .fn=mod_wasm_info_modules,       .client_only=false, .ee_only=false, .perm=PERM_NONE           },
 	{ .name="xdr-dc-state",            .fn=as_xdr_dc_state,             .client_only=false, .ee_only=true,  .perm=PERM_NONE           },
 	{ .name="xdr-get-filter",          .fn=as_xdr_get_filter,           .client_only=false, .ee_only=true,  .perm=PERM_NONE           },
 	{ .name="xdr-set-filter",          .fn=as_xdr_set_filter,           .client_only=false, .ee_only=true,  .perm=PERM_XDR_SET_FILTER }

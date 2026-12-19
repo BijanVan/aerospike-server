@@ -1,0 +1,59 @@
+schema_version: 1
+
+context:
+  version: "51.0.1"
+
+package:
+  name: wasmtime
+  version: ${{ version }}
+
+source:
+  - if: linux and x86_64
+    then:
+      url: https://github.com/bytecodealliance/wasmtime/releases/download/v${{ version }}/wasmtime-v${{ version }}-x86_64-linux.tar.xz
+      sha256: 8c811009ab8a6eb455848db88de26b4f907fda6369327eb8f836e2c1c05f48f8
+      target_directory: cli
+  - if: linux and aarch64
+    then:
+      url: https://github.com/bytecodealliance/wasmtime/releases/download/v${{ version }}/wasmtime-v${{ version }}-aarch64-linux.tar.xz
+      sha256: 84646ecd42823fb3cbec4479d0c0c629f0e99bf441a73e3bbee0366658ca729a
+      target_directory: cli
+  - if: osx and arm64
+    then:
+      url: https://github.com/bytecodealliance/wasmtime/releases/download/v${{ version }}/wasmtime-v${{ version }}-aarch64-macos.tar.xz
+      sha256: 6f6de2edcc20725a531ecd148e33e6ec548eb498d99aaf9040829e2c54738790
+      target_directory: cli
+  - if: linux and x86_64
+    then:
+      url: https://github.com/bytecodealliance/wasmtime/releases/download/v${{ version }}/wasmtime-v${{ version }}-x86_64-linux-c-api.tar.xz
+      sha256: a568e7d5e9beb8cd46960dd704409c7ca25d66933549601d3a4351daf4c64ede
+      target_directory: c-api
+  - if: linux and aarch64
+    then:
+      url: https://github.com/bytecodealliance/wasmtime/releases/download/v${{ version }}/wasmtime-v${{ version }}-aarch64-linux-c-api.tar.xz
+      sha256: 5473bceff8baa3e8dea1ee9f2ff293caf46d0e6eaef2ded999bd3479d9c90bef
+      target_directory: c-api
+  - if: osx and arm64
+    then:
+      url: https://github.com/bytecodealliance/wasmtime/releases/download/v${{ version }}/wasmtime-v${{ version }}-aarch64-macos-c-api.tar.xz
+      sha256: 2e1c42aa24d6079cf55ad2e536857761e3e4aace21b157699cf357ff7d2fd244
+      target_directory: c-api
+
+build:
+  skip:
+    - not ((linux and (x86_64 or aarch64)) or (osx and arm64))
+  dynamic_linking:
+    binary_relocation: false
+  script: |
+    set -euo pipefail
+    mkdir -p "$PREFIX/bin" "$PREFIX/include" "$PREFIX/lib"
+    install -m755 cli/wasmtime "$PREFIX/bin/wasmtime"
+    cp -RP c-api/include/. "$PREFIX/include/"
+    cp -RP c-api/lib/. "$PREFIX/lib/"
+
+about:
+  homepage: https://wasmtime.dev/
+  repository: https://github.com/bytecodealliance/wasmtime
+  license: Apache-2.0 WITH LLVM-exception
+  license_file: cli/LICENSE
+  summary: Standalone WebAssembly runtime CLI and C/C++ API (Wasmtime)

@@ -343,6 +343,12 @@ CF_MUST_CHECK int32_t cf_socket_recv_all(cf_socket* sock, void* buff,
 		size_t size, int32_t flags, int32_t timeout);
 CF_MUST_CHECK int32_t cf_socket_send_all(cf_socket* sock, const void* buff,
 		size_t size, int32_t flags, int32_t timeout);
+CF_MUST_CHECK int32_t cf_socket_send_all_deadline(cf_socket* sock,
+		const void* buff, size_t size, int32_t flags, int32_t timeout,
+		uint64_t deadline_ns);
+CF_MUST_CHECK int32_t cf_socket_send_all_ex(cf_socket* sock, const void* buff,
+		size_t size, int32_t flags, int32_t timeout, uint64_t deadline_ns,
+		bool (*is_cancelled)(void*), void* cancel_udata);
 CF_MUST_CHECK int32_t cf_socket_try_send_all(cf_socket* sock, const void* buff,
 		size_t size, int32_t flags);
 

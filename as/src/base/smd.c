@@ -127,6 +127,12 @@ COMPILER_ASSERT(sizeof(smd_mt) / sizeof(msg_template) == NUM_SMD_FIELDS);
 #define SMD_MSG_SCRATCH_SIZE 64 // TODO - rethink... could be smaller?
 
 typedef enum {
+	SMD_SET_REPLY_ACK = 0,
+	SMD_SET_REPLY_NACK = 1,
+	SMD_SET_REPLY_REJECT = 2,
+} smd_set_reply_type;
+
+typedef enum {
 	// These values are used on the wire - don't change them.
 	SMD_OP_SET_TO_PR = 0,
 	SMD_OP_REPORT_ALL_VERS_TO_PR,
@@ -141,6 +147,7 @@ typedef enum {
 
 	SMD_OP_SET_ACK,
 	SMD_OP_SET_NACK,
+	SMD_OP_SET_REJECT,
 
 	// Must be last - these are internal ops and don't go on the wire.
 	SMD_OP_CLUSTER_CHANGED,
@@ -162,6 +169,7 @@ static const char* const op_type_str[] = { [SMD_OP_SET_TO_PR] = "set-to-pr",
 
 	[SMD_OP_SET_ACK] = "set-ack",
 	[SMD_OP_SET_NACK] = "set-nack",
+	[SMD_OP_SET_REJECT] = "set-reject",
 
 	[SMD_OP_CLUSTER_CHANGED] = "cluster-changed",
 	[SMD_OP_START_SET] = "start-set" };
@@ -175,6 +183,7 @@ typedef enum {
 	STATE_DIRTY,
 	STATE_CLEAN,
 	STATE_SET,
+	STATE_RECONCILE_BLOCKED,
 
 	NUM_SMD_STATES
 } smd_state;
@@ -184,7 +193,8 @@ static const char* const state_str[] = { [STATE_PR] = "pr",
 	[STATE_MERGING] = "merging",
 	[STATE_DIRTY] = "dirty",
 	[STATE_CLEAN] = "clean",
-	[STATE_SET] = "set" };
+	[STATE_SET] = "set",
+	[STATE_RECONCILE_BLOCKED] = "blocked" };
 
 COMPILER_ASSERT(sizeof(state_str) / sizeof(const char*) == NUM_SMD_STATES);
 
@@ -273,6 +283,7 @@ typedef struct smd_op_s {
 
 	// For originator of set operations.
 	as_smd_set_fn set_cb;
+	void (*set_status_cb)(as_smd_set_status status, void* udata);
 	void* set_udata;
 	uint64_t set_timeout;
 } smd_op;
@@ -281,6 +292,7 @@ typedef struct smd_set_entry_s {
 	uint64_t cl_key;
 
 	as_smd_set_fn cb;
+	void (*status_cb)(as_smd_set_status status, void* udata);
 	void* udata;
 	uint64_t deadline_ms;
 
@@ -292,6 +304,7 @@ typedef struct smd_set_entry_s {
 typedef struct set_orig_reduce_udata_s {
 	int wait_ms;
 	uint64_t now_ms;
+	cf_vector* retry_tids;
 } set_orig_reduce_udata;
 
 #define NUM_FUTURE_MODULES 10 // hopefully won't add more than this
@@ -340,7 +353,7 @@ COMPILER_ASSERT(sizeof(g_module_table) / sizeof(smd_module) == AS_SMD_NUM_MODULE
 static int smd_msg_recv_cb(cf_node node_id, msg* m, void* udata);
 static void smd_cluster_changed_cb(const as_exchange_cluster_changed_event* ex_event,
 		void* udata);
-static void smd_set_blocking_cb(bool result, void* udata);
+static void smd_set_blocking_status_cb(as_smd_set_status status, void* udata);
 
 // Parse fabric msg.
 static bool smd_msg_parse(msg* m, smd_op* op);
@@ -367,7 +380,7 @@ static void op_set_from_pr(smd_op* op);
 static void op_req_ver_from_pr(smd_op* op);
 static void op_full_from_pr(smd_op* op);
 static void op_req_full_from_pr(smd_op* op);
-static void op_finish_set(smd_op* op, bool success);
+static void op_finish_set(smd_op* op, smd_set_reply_type reply);
 
 // Pending set queue.
 static bool pending_set_q_contains(const smd_op* op);
@@ -379,7 +392,7 @@ static void send_full_from_pr(smd_module* module);
 static void send_report_all_ver_to_pr(void);
 static void send_report_ver_to_pr(smd_module* module);
 static void send_ack_to_pr(smd_op* op);
-static void send_set_reply(smd_module* module, bool success);
+static void send_set_reply(smd_module* module, smd_set_reply_type reply);
 static void send_set_from_orig(uint32_t set_tid, smd_set_entry* entry);
 
 // Fabric msg retransmit.
@@ -656,6 +669,7 @@ as_smd_set(as_smd_id id, const char* key, const char* value,
 	op->module = smd_get_module(id);
 
 	op->set_cb = set_cb;
+	op->set_status_cb = NULL;
 	op->set_udata = udata;
 	op->set_timeout = (timeout == 0 ? DEFAULT_SET_TIMEOUT_MS : timeout);
 
@@ -665,26 +679,48 @@ as_smd_set(as_smd_id id, const char* key, const char* value,
 	cf_queue_push(&g_smd.event_q, &op);
 }
 
-bool
-as_smd_set_blocking(as_smd_id id, const char* key, const char* value,
+as_smd_set_status
+as_smd_set_blocking_ex(as_smd_id id, const char* key, const char* value,
 		uint64_t timeout)
 {
 	cf_detail(AS_SMD, "{%d} blocking-set start - key %s", id, key);
 
 	cf_queue q;
 
-	cf_queue_init(&q, sizeof(bool), 1, true);
-	as_smd_set(id, key, value, smd_set_blocking_cb, &q, timeout);
+	cf_queue_init(&q, sizeof(as_smd_set_status), 1, true);
 
-	bool result;
+	smd_op* op = smd_op_create();
 
-	cf_queue_pop(&q, &result, CF_QUEUE_FOREVER);
+	op->type = SMD_OP_START_SET;
+	op->src = g_config.self_node;
+	op->module = smd_get_module(id);
+
+	op->set_cb = NULL;
+	op->set_status_cb = smd_set_blocking_status_cb;
+	op->set_udata = &q;
+	op->set_timeout = (timeout == 0 ? DEFAULT_SET_TIMEOUT_MS : timeout);
+
+	item_vec_init(&op->items, 1);
+	item_vec_append(&op->items, smd_item_create_copy(key, value, 0, 0));
+
+	cf_queue_push(&g_smd.event_q, &op);
+
+	as_smd_set_status status;
+
+	cf_queue_pop(&q, &status, CF_QUEUE_FOREVER);
 	cf_queue_destroy(&q);
 
-	cf_detail(AS_SMD, "{%d} blocking-set finished - key %s success %s", id, key,
-			(result ? "true" : "false"));
+	cf_detail(AS_SMD, "{%d} blocking-set finished - key %s status %d", id, key,
+			status);
 
-	return result;
+	return status;
+}
+
+bool
+as_smd_set_blocking(as_smd_id id, const char* key, const char* value,
+		uint64_t timeout)
+{
+	return as_smd_set_blocking_ex(id, key, value, timeout) == AS_SMD_SET_OK;
 }
 
 void
@@ -791,9 +827,9 @@ smd_cluster_changed_cb(const as_exchange_cluster_changed_event* ex_event,
 }
 
 static void
-smd_set_blocking_cb(bool result, void* udata)
+smd_set_blocking_status_cb(as_smd_set_status status, void* udata)
 {
-	cf_queue_push((cf_queue*)udata, &result);
+	cf_queue_push((cf_queue*)udata, &status);
 }
 
 //==========================================================
@@ -916,6 +952,7 @@ smd_msg_parse(msg* m, smd_op* op)
 
 	case SMD_OP_SET_ACK:
 	case SMD_OP_SET_NACK:
+	case SMD_OP_SET_REJECT:
 		if (msg_get_uint64(m, SMD_MSG_TID, &op->tid) != 0) {
 			cf_warning(AS_SMD, "msg missing tid");
 			return false;
@@ -1064,7 +1101,8 @@ run_smd(void* udata)
 
 				cf_queue_pop(&g_smd.pending_set_q, &pending_op, CF_QUEUE_NOWAIT);
 
-				if (pending_op->module->state == STATE_PR) {
+				if (pending_op->module->state == STATE_PR ||
+						pending_op->module->state == STATE_RECONCILE_BLOCKED) {
 					smd_lock();
 					smd_event(pending_op);
 					smd_unlock();
@@ -1121,9 +1159,49 @@ pr_try_retransmit(void)
 static int
 set_orig_try_retransmit_or_expire(void)
 {
-	set_orig_reduce_udata udata = { .wait_ms = INT_MAX, .now_ms = cf_getms() };
+	cf_vector_define(retry_tids, sizeof(uint32_t), 4, 0);
+
+	set_orig_reduce_udata udata = {
+		.wait_ms = INT_MAX,
+		.now_ms = cf_getms(),
+		.retry_tids = &retry_tids,
+	};
 
 	cf_shash_reduce(g_smd.set_h, set_orig_reduce_cb, &udata);
+
+	// Retransmit after cf_shash_reduce() completes because synchronous principal
+	// handling can resolve and destroy `entry` inside send_set_from_orig().
+	for (uint32_t i = 0; i < cf_vector_size(&retry_tids); i++) {
+		uint32_t tid = 0;
+		cf_vector_get(&retry_tids, i, &tid);
+		smd_set_entry* entry = NULL;
+
+		if (cf_shash_get(g_smd.set_h, &tid, &entry) != CF_SHASH_OK) {
+			continue;
+		}
+
+		send_set_from_orig(tid, entry);
+
+		// Re-lookup before computing wait_ms: send_set_from_orig() may have
+		// completed and destroyed `entry` synchronously on the principal.
+		if (cf_shash_get(g_smd.set_h, &tid, &entry) == CF_SHASH_OK) {
+			uint64_t next_ms = entry->deadline_ms;
+
+			if (entry->retry_next_ms != 0 && entry->retry_next_ms < next_ms) {
+				next_ms = entry->retry_next_ms;
+			}
+
+			int wait_ms = next_ms > udata.now_ms
+					? (int)(next_ms - udata.now_ms)
+					: 0;
+
+			if (wait_ms < udata.wait_ms) {
+				udata.wait_ms = wait_ms;
+			}
+		}
+	}
+
+	cf_vector_destroy(&retry_tids);
 
 	return udata.wait_ms;
 }
@@ -1135,7 +1213,10 @@ set_orig_reduce_cb(const void* key, void* value, void* udata)
 	set_orig_reduce_udata* p = (set_orig_reduce_udata*)udata;
 
 	if (entry->deadline_ms < p->now_ms) {
-		if (entry->cb != NULL) {
+		if (entry->status_cb != NULL) {
+			entry->status_cb(AS_SMD_SET_TIMEOUT, entry->udata);
+		}
+		else if (entry->cb != NULL) {
 			entry->cb(false, entry->udata);
 		}
 
@@ -1145,7 +1226,9 @@ set_orig_reduce_cb(const void* key, void* value, void* udata)
 	}
 
 	if (entry->retry_next_ms != 0 && entry->retry_next_ms <= p->now_ms) {
-		send_set_from_orig(*(uint32_t*)key, entry);
+		uint32_t tid = *(const uint32_t*)key;
+		cf_vector_append(p->retry_tids, &tid);
+		return CF_SHASH_OK;
 	}
 
 	uint64_t next_ms = entry->deadline_ms;
@@ -1187,6 +1270,7 @@ smd_event(smd_op* op)
 	case SMD_OP_SET_TO_PR:
 	case SMD_OP_SET_ACK:
 	case SMD_OP_SET_NACK:
+	case SMD_OP_SET_REJECT:
 		break; // these don't care about src or cluster key
 	default:
 		if (node_index < 0 || g_smd.cl_key != op->cl_key) {
@@ -1229,10 +1313,13 @@ smd_event(smd_op* op)
 		break;
 
 	case SMD_OP_SET_ACK:
-		op_finish_set(op, true);
+		op_finish_set(op, SMD_SET_REPLY_ACK);
 		break;
 	case SMD_OP_SET_NACK:
-		op_finish_set(op, false);
+		op_finish_set(op, SMD_SET_REPLY_NACK);
+		break;
+	case SMD_OP_SET_REJECT:
+		op_finish_set(op, SMD_SET_REPLY_REJECT);
 		break;
 
 	default:
@@ -1265,7 +1352,7 @@ op_cluster_changed(smd_op* op)
 		}
 
 		if (was_pr && module->state == STATE_SET) {
-			send_set_reply(module, false);
+			send_set_reply(module, SMD_SET_REPLY_NACK);
 		}
 
 		pr_clear_retry_msgs(module);
@@ -1330,6 +1417,7 @@ op_start_set(smd_op* op)
 
 	entry->cl_key = g_smd.cl_key;
 	entry->cb = op->set_cb;
+	entry->status_cb = op->set_status_cb;
 	entry->udata = op->set_udata;
 	entry->deadline_ms = now_ms + op->set_timeout;
 	entry->retry_next_ms = 0;
@@ -1353,6 +1441,17 @@ op_set_to_pr(smd_op* op)
 
 	if (cf_vector_size(&op->items) != 1) {
 		cf_warning(AS_SMD, "bad msg item count %u", cf_vector_size(&op->items));
+		return;
+	}
+
+	if (smd_is_pr() && module->state == STATE_RECONCILE_BLOCKED) {
+		module->set_src = op->src;
+		module->set_key = op->cl_key;
+		module->set_tid = op->tid;
+		cf_warning(AS_SMD,
+				"module %s rejecting set while reconciliation is blocked",
+				module->name);
+		send_set_reply(module, SMD_SET_REPLY_REJECT);
 		return;
 	}
 
@@ -1383,11 +1482,47 @@ op_set_to_pr(smd_op* op)
 
 	if (! smd_is_pr()) {
 		OP_DETAIL("not principal - ignoring");
-		send_set_reply(module, false);
+		send_set_reply(module, SMD_SET_REPLY_NACK);
 		return;
 	}
 
 	as_smd_item* op_item = item_vec_get(&op->items, 0);
+
+	if (module->id == AS_SMD_MODULE_UDF && op_item->value != NULL) {
+		uint64_t new_len = (uint64_t)strlen(op_item->value);
+		uint64_t old_len = 0;
+		uint64_t other_bytes = 0;
+
+		for (uint32_t i = 0; i < cf_vector_size(&module->db); i++) {
+			const as_smd_item* existing = item_vec_get_const(&module->db, i);
+
+			if (existing->value == NULL) {
+				continue;
+			}
+
+			if (strcmp(existing->key, op_item->key) == 0) {
+				old_len = (uint64_t)strlen(existing->value);
+			}
+			else {
+				other_bytes += (uint64_t)strlen(existing->value);
+			}
+		}
+
+		uint64_t total_bytes = other_bytes + new_len;
+
+		// Allow non-growing replacements even when a prior merge pushed total
+		// above the admission cap, so operators can shrink or fix modules.
+		if (total_bytes > AS_SMD_UDF_MAX_TOTAL_VALUE_BYTES &&
+				! (old_len > 0 && new_len <= old_len)) {
+			cf_warning(AS_SMD,
+					"module %s rejecting set for key %s: aggregate value size %lu exceeds %llu",
+					module->name, op_item->key, total_bytes,
+					AS_SMD_UDF_MAX_TOTAL_VALUE_BYTES);
+			send_set_reply(module, SMD_SET_REPLY_REJECT);
+			return;
+		}
+	}
+
 	const as_smd_item* item = module_set_pr(module, op_item->key, op_item->value);
 
 	op_item->key = NULL;
@@ -1402,11 +1537,11 @@ op_set_to_pr(smd_op* op)
 		module->state = next_state;
 
 		if (g_smd.node_count == 1) {
-			send_set_reply(module, true);
+			send_set_reply(module, SMD_SET_REPLY_ACK);
 		}
 	}
 	else {
-		send_set_reply(module, true);
+		send_set_reply(module, SMD_SET_REPLY_ACK);
 	}
 }
 
@@ -1559,6 +1694,54 @@ op_full_to_pr(smd_op* op)
 		return;
 	}
 
+	// For AS_SMD_MODULE_UDF, verify order-independent final aggregate size
+	// before mutating module->db so reconciliation never partially drops
+	// committed registrations or overflows msgpack serialization.
+	if (module->id == AS_SMD_MODULE_UDF) {
+		uint64_t final_bytes = 0;
+
+		for (uint32_t i = 0; i < cf_vector_size(&module->db); i++) {
+			const as_smd_item* existing = item_vec_get_const(&module->db, i);
+
+			if (existing->value != NULL) {
+				final_bytes += (uint64_t)strlen(existing->value);
+			}
+		}
+
+		for (uint32_t i = 0; i < cf_vector_size(&module->merge); i++) {
+			const as_smd_item* new_item =
+					item_vec_get_const(&module->merge, i);
+			uint32_t ix;
+
+			if (smd_hash_get(&module->db_h, new_item->key, &ix)) {
+				const as_smd_item* old_item =
+						item_vec_get_const(&module->db, ix);
+
+				if (old_item->value != NULL) {
+					final_bytes -= (uint64_t)strlen(old_item->value);
+				}
+			}
+
+			if (new_item->value != NULL) {
+				final_bytes += (uint64_t)strlen(new_item->value);
+			}
+		}
+
+		if (final_bytes > AS_SMD_UDF_MAX_PACK_VALUE_BYTES) {
+			cf_warning(AS_SMD,
+					"module %s halting reconciliation merge (state=blocked): aggregate value size %lu exceeds %llu; remove oversized UDFs on diverging nodes and re-form cluster to recover",
+					module->name, final_bytes,
+					AS_SMD_UDF_MAX_PACK_VALUE_BYTES);
+			for (uint32_t i = 0; i < cf_vector_size(&module->merge); i++) {
+				smd_item_destroy(item_vec_get(&module->merge, i));
+			}
+			item_vec_disown_items(&module->merge);
+			smd_hash_clear(&module->merge_h);
+			module->state = STATE_RECONCILE_BLOCKED;
+			return;
+		}
+	}
+
 	for (uint32_t i = 0; i < cf_vector_size(&module->merge); i++) {
 		as_smd_item* new_item = item_vec_get(&module->merge, i);
 		uint32_t ix;
@@ -1614,7 +1797,7 @@ op_ack_to_pr(smd_op* op)
 	// else - got all acks.
 
 	if (module->state == STATE_SET) {
-		send_set_reply(module, true);
+		send_set_reply(module, SMD_SET_REPLY_ACK);
 	}
 
 	OP_DETAIL("move to state %s", state_str[STATE_PR]);
@@ -1741,7 +1924,7 @@ op_req_full_from_pr(smd_op* op)
 }
 
 static void
-op_finish_set(smd_op* op, bool success)
+op_finish_set(smd_op* op, smd_set_reply_type reply)
 {
 	smd_set_entry* entry;
 	uint32_t tid = (uint32_t)op->tid;
@@ -1756,7 +1939,7 @@ op_finish_set(smd_op* op, bool success)
 		return;
 	}
 
-	if (! success) {
+	if (reply == SMD_SET_REPLY_NACK) {
 		entry->retry_next_ms = cf_getms() + SET_RETRY_MS;
 		return;
 	}
@@ -1765,8 +1948,13 @@ op_finish_set(smd_op* op, bool success)
 
 	cf_assert(ret == CF_SHASH_OK, AS_SMD, "shash_delete");
 
-	if (entry->cb != NULL) {
-		entry->cb(true, entry->udata);
+	if (entry->status_cb != NULL) {
+		entry->status_cb(reply == SMD_SET_REPLY_ACK ? AS_SMD_SET_OK
+													: AS_SMD_SET_REJECTED,
+				entry->udata);
+	}
+	else if (entry->cb != NULL) {
+		entry->cb(reply == SMD_SET_REPLY_ACK, entry->udata);
 	}
 
 	smd_set_entry_destroy(entry);
@@ -1909,7 +2097,7 @@ send_ack_to_pr(smd_op* op)
 }
 
 static void
-send_set_reply(smd_module* module, bool success)
+send_set_reply(smd_module* module, smd_set_reply_type reply)
 {
 	if (module->set_src == g_config.self_node) {
 		smd_op op = {
@@ -1917,15 +2105,24 @@ send_set_reply(smd_module* module, bool success)
 			.tid = module->set_tid,
 		};
 
-		op_finish_set(&op, success);
+		op_finish_set(&op, reply);
 		return;
+	}
+
+	uint32_t op_code = SMD_OP_SET_NACK;
+
+	if (reply == SMD_SET_REPLY_ACK) {
+		op_code = SMD_OP_SET_ACK;
+	}
+	else if (reply == SMD_SET_REPLY_REJECT) {
+		op_code = SMD_OP_SET_REJECT;
 	}
 
 	msg* m = as_fabric_msg_get(M_TYPE_SMD);
 
 	msg_set_uint64(m, SMD_MSG_TID, module->set_tid);
 	msg_set_uint64(m, SMD_MSG_CLUSTER_KEY, module->set_key);
-	msg_set_uint32(m, SMD_MSG_OP, success ? SMD_OP_SET_ACK : SMD_OP_SET_NACK);
+	msg_set_uint32(m, SMD_MSG_OP, op_code);
 
 	msg_set_uint32(m, SMD_MSG_MODULE_ID, (uint32_t)module->id);
 
@@ -2422,6 +2619,24 @@ module_restore_from_disk(smd_module* module)
 
 	json_decref(j_file);
 	module_regen_key2index(module);
+
+	if (module->id == AS_SMD_MODULE_UDF) {
+		uint64_t total_bytes = 0;
+
+		for (uint32_t i = 0; i < cf_vector_size(&module->db); i++) {
+			const as_smd_item* item = item_vec_get_const(&module->db, i);
+
+			if (item->value != NULL) {
+				total_bytes += (uint64_t)strlen(item->value);
+			}
+		}
+
+		if (total_bytes > AS_SMD_UDF_MAX_PACK_VALUE_BYTES) {
+			cf_crash(AS_SMD,
+					"UDF SMD file '%s' aggregate value size %lu exceeds maximum %llu",
+					smd_path, total_bytes, AS_SMD_UDF_MAX_PACK_VALUE_BYTES);
+		}
+	}
 }
 
 static void

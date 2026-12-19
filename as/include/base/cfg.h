@@ -40,6 +40,7 @@
 #include "socket.h"
 #include "tls.h"
 
+#include "base/mod_wasm.h"
 #include "base/security_config.h"
 #include "base/xdr.h"
 #include "fabric/clustering.h"
@@ -192,6 +193,7 @@ typedef struct as_config_s {
 	//
 
 	mod_lua_config mod_lua;
+	mod_wasm_config mod_wasm;
 	as_sec_config sec_cfg;
 	as_xdr_config xdr_cfg; // TODO - Forcing cfg.h to include xdr.h. Consider *.
 

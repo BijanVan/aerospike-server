@@ -64,6 +64,7 @@
 #include "base/exp.h"
 #include "base/expop.h"
 #include "base/index.h"
+#include "base/mod_wasm.h"
 #include "base/masking.h"
 #include "base/mrt_monitor.h"
 #include "base/proto.h"
@@ -164,8 +165,9 @@ static void sort_geo_range(as_query_geo_range* geo);
 static bool find_sindex(as_query_job* _job);
 static bool validate_background_query_rps(const as_namespace* ns, uint32_t* rps);
 
-static size_t send_blocking_response_chunk(as_file_handle* fd_h, uint8_t* buf,
-		size_t size, int32_t timeout, bool compress,
+static size_t send_blocking_response_chunk_deadline(as_file_handle* fd_h,
+		uint8_t* buf, size_t size, int32_t timeout, uint64_t deadline_ns,
+		bool (*is_cancelled)(void*), void* cancel_udata, bool compress,
 		as_proto_comp_stat* comp_stat);
 
 static bool record_matches_query(as_query_job* _job, as_storage_rd* rd);
@@ -1138,8 +1140,10 @@ validate_background_query_rps(const as_namespace* ns, uint32_t* rps)
 }
 
 static size_t
-send_blocking_response_chunk(as_file_handle* fd_h, uint8_t* buf, size_t size,
-		int32_t timeout, bool compress, as_proto_comp_stat* comp_stat)
+send_blocking_response_chunk_deadline(as_file_handle* fd_h, uint8_t* buf,
+		size_t size, int32_t timeout, uint64_t deadline_ns,
+		bool (*is_cancelled)(void*), void* cancel_udata, bool compress,
+		as_proto_comp_stat* comp_stat)
 {
 	cf_socket* sock = &fd_h->sock;
 	as_proto* proto = (as_proto*)buf;
@@ -1155,9 +1159,12 @@ send_blocking_response_chunk(as_file_handle* fd_h, uint8_t* buf, size_t size,
 		msgp = as_proto_compress(msgp, &size, comp_stat);
 	}
 
-	if (cf_socket_send_all(sock, msgp, size, MSG_NOSIGNAL, timeout) < 0) {
+	if (cf_socket_send_all_ex(sock, msgp, size, MSG_NOSIGNAL, timeout,
+				deadline_ns, is_cancelled, cancel_udata) < 0) {
+		int saved_errno = errno;
 		cf_warning(AS_QUERY, "error sending to %s - fd %d sz %lu %s",
-				fd_h->client, CSFD(sock), size, cf_strerror(errno));
+				fd_h->client, CSFD(sock), size, cf_strerror(saved_errno));
+		errno = saved_errno;
 		return 0;
 	}
 
@@ -1532,10 +1539,17 @@ conn_query_job_destroy(conn_query_job* job)
 	cf_mutex_destroy(&job->fd_lock);
 }
 
-static void
-conn_query_job_finish(conn_query_job* job)
+static bool
+conn_query_job_is_abandoned_cb(void* udata)
+{
+	return as_query_job_get_abandoned((const as_query_job*)udata) != 0;
+}
+
+static int
+conn_query_job_finish_ex(conn_query_job* job, uint64_t deadline_ns)
 {
 	as_query_job* _job = (as_query_job*)job;
+	int abandoned = as_query_job_get_abandoned(_job);
 
 	if (job->fd_h) {
 		if (_job->is_short) {
@@ -1543,14 +1557,28 @@ conn_query_job_finish(conn_query_job* job)
 		}
 		else {
 			uint64_t before_ns = cf_getns();
+			int32_t fin_timeout = job->fd_timeout;
 
-			// TODO - perhaps reflect in monitor if send fails?
-			size_t size_sent = as_msg_send_fin_timeout(&job->fd_h->sock,
-					(uint32_t)_job->abandoned, job->fd_timeout);
+			if (abandoned != 0 && fin_timeout <= 0 && deadline_ns == 0) {
+				fin_timeout = CF_SOCKET_TIMEOUT;
+			}
+
+			size_t size_sent = as_msg_send_fin_ex(&job->fd_h->sock,
+					(uint32_t)abandoned, fin_timeout, deadline_ns,
+					abandoned == 0 ? conn_query_job_is_abandoned_cb : NULL,
+					_job);
 
 			if (size_sent != 0) {
 				job->net_io_ns += cf_getns() - before_ns;
 				job->net_io_bytes += size_sent;
+			}
+			else if (abandoned == 0) {
+				int reason = (errno == ETIMEDOUT && deadline_ns != 0 &&
+									 cf_getns() >= deadline_ns)
+						? AS_ERR_TIMEOUT
+						: (errno == ETIMEDOUT ? AS_QUERY_RESPONSE_TIMEOUT
+											  : AS_QUERY_RESPONSE_ERROR);
+				as_query_manager_abandon_job(_job, reason);
 			}
 
 			conn_query_job_release_fd(job, size_sent == 0);
@@ -1558,10 +1586,24 @@ conn_query_job_finish(conn_query_job* job)
 	}
 
 	cf_mutex_destroy(&job->fd_lock);
+	return as_query_job_get_abandoned(_job);
 }
 
+static void
+conn_query_job_finish(conn_query_job* job)
+{
+	(void)conn_query_job_finish_ex(job, 0);
+}
+
+typedef enum conn_send_mode_e {
+	CONN_SEND_BASIC = 0,
+	CONN_SEND_AGGR_SUCCESS = 1,
+	CONN_SEND_AGGR_FAILURE = 2,
+} conn_send_mode;
+
 static bool
-conn_query_job_send_response(conn_query_job* job, uint8_t* buf, size_t size)
+conn_query_job_send_response_ex(conn_query_job* job, uint8_t* buf, size_t size,
+		uint64_t deadline_ns, conn_send_mode mode)
 {
 	as_query_job* _job = (as_query_job*)job;
 
@@ -1573,18 +1615,50 @@ conn_query_job_send_response(conn_query_job* job, uint8_t* buf, size_t size)
 		return false;
 	}
 
+	if (mode == CONN_SEND_AGGR_SUCCESS &&
+			as_query_job_get_abandoned(_job) != 0) {
+		cf_mutex_unlock(&job->fd_lock);
+		return false;
+	}
+
+	if (deadline_ns != 0 && cf_getns() >= deadline_ns) {
+		cf_mutex_unlock(&job->fd_lock);
+		if (mode != CONN_SEND_AGGR_FAILURE) {
+			as_query_manager_abandon_job(_job, AS_ERR_TIMEOUT);
+		}
+		return false;
+	}
+
 	uint64_t before_ns = 0;
 
 	if (! _job->is_short) {
 		before_ns = cf_getns();
 	}
 
-	size_t size_sent = send_blocking_response_chunk(job->fd_h, buf, size,
-			job->fd_timeout, job->compress_response, &_job->ns->query_comp_stat);
+	int32_t send_timeout = job->fd_timeout;
+
+	if (mode == CONN_SEND_AGGR_FAILURE && send_timeout <= 0 &&
+			deadline_ns == 0) {
+		send_timeout = CF_SOCKET_TIMEOUT;
+	}
+
+	size_t size_sent = send_blocking_response_chunk_deadline(job->fd_h, buf,
+			size, send_timeout, deadline_ns,
+			mode == CONN_SEND_AGGR_SUCCESS ? conn_query_job_is_abandoned_cb
+										   : NULL,
+			_job, job->compress_response, &_job->ns->query_comp_stat);
 
 	if (size_sent == 0) {
-		int reason = errno == ETIMEDOUT ? AS_QUERY_RESPONSE_TIMEOUT
-										: AS_QUERY_RESPONSE_ERROR;
+		int reason;
+
+		if (errno == ETIMEDOUT) {
+			reason = (deadline_ns != 0 && cf_getns() >= deadline_ns)
+					? AS_ERR_TIMEOUT
+					: AS_QUERY_RESPONSE_TIMEOUT;
+		}
+		else {
+			reason = AS_QUERY_RESPONSE_ERROR;
+		}
 
 		conn_query_job_release_fd(job, true);
 		cf_mutex_unlock(&job->fd_lock);
@@ -1600,6 +1674,12 @@ conn_query_job_send_response(conn_query_job* job, uint8_t* buf, size_t size)
 
 	cf_mutex_unlock(&job->fd_lock);
 	return true;
+}
+
+static bool
+conn_query_job_send_response(conn_query_job* job, uint8_t* buf, size_t size)
+{
+	return conn_query_job_send_response_ex(job, buf, size, 0, CONN_SEND_BASIC);
 }
 
 static void
@@ -2485,7 +2565,7 @@ typedef struct aggr_query_job_s {
 
 	// Derived class data:
 	as_aggr_call aggr_call;
-	bool ostream_failed; // TODO - hack for hotfix - replace eventually
+	uint64_t end_ns;
 } aggr_query_job;
 
 static void aggr_query_job_slice(as_query_job* _job,
@@ -2501,6 +2581,7 @@ typedef struct aggr_query_slice_s {
 	aggr_query_job* job;
 	cf_ll* ll;
 	cf_buf_builder** bb_r;
+	bool ostream_failed;
 } aggr_query_slice;
 
 static void aggr_query_job_init(aggr_query_job* job);
@@ -2512,15 +2593,23 @@ static void aggr_query_add_digest(const as_namespace* ns, cf_ll* ll,
 		as_index_ref* r_ref);
 static as_stream_status aggr_query_ostream_write(void* udata, as_val* val);
 static bool aggr_query_pre_check(void* udata, udf_record* urecord);
+static bool aggr_query_is_abandoned(void* udata);
+static uint64_t aggr_query_deadline_ns(void* udata);
 static void aggr_query_add_val_response(aggr_query_slice* slice,
 		const as_val* val, bool success);
 
 static const as_aggr_hooks pi_query_aggr_hooks = {
-	.ostream_write = aggr_query_ostream_write, .pre_check = NULL
+	.ostream_write = aggr_query_ostream_write,
+	.pre_check = NULL,
+	.is_abandoned = aggr_query_is_abandoned,
+	.deadline_ns = aggr_query_deadline_ns,
 };
 
 static const as_aggr_hooks si_query_aggr_hooks = {
-	.ostream_write = aggr_query_ostream_write, .pre_check = aggr_query_pre_check
+	.ostream_write = aggr_query_ostream_write,
+	.pre_check = aggr_query_pre_check,
+	.is_abandoned = aggr_query_is_abandoned,
+	.deadline_ns = aggr_query_deadline_ns,
 };
 
 //----------------------------------------------------------
@@ -2616,6 +2705,14 @@ aggr_query_job_start(as_transaction* tr, as_namespace* ns)
 		return AS_ERR_PARAMETER;
 	}
 
+	if (tr->msgp->msg.transaction_ttl != 0) {
+		job->end_ns = tr->start_time +
+				((uint64_t)tr->msgp->msg.transaction_ttl * 1000000ULL);
+	}
+	else {
+		job->end_ns = 0;
+	}
+
 	cf_debug(AS_QUERY,
 			"starting aggregation query job %lu {%s:%s:%s} rps %u socket-timeout %d from %s",
 			_job->trid, ns->name, _job->set_name,
@@ -2646,6 +2743,16 @@ aggr_query_job_slice(as_query_job* _job, as_partition_reservation* rsv,
 	}
 
 	aggr_query_job* job = (aggr_query_job*)_job;
+
+	if (as_query_job_get_abandoned(_job) != 0) {
+		return;
+	}
+
+	if (job->end_ns != 0 && cf_getns() >= job->end_ns) {
+		(void)as_query_manager_try_abandon_job(_job, AS_ERR_TIMEOUT);
+		return;
+	}
+
 	cf_ll ll;
 
 	cf_ll_init(&ll, as_aggr_keys_destroy_cb, false);
@@ -2661,7 +2768,7 @@ aggr_query_job_slice(as_query_job* _job, as_partition_reservation* rsv,
 
 	cf_buf_builder_reserve(&bb, (int)sizeof(as_proto), NULL);
 
-	aggr_query_slice slice = { job, &ll, &bb };
+	aggr_query_slice slice = { job, &ll, &bb, false };
 
 	if (_job->si != NULL) {
 		as_sindex_tree_query(_job->si, _job->range, rsv, 0, NULL,
@@ -2675,47 +2782,66 @@ aggr_query_job_slice(as_query_job* _job, as_partition_reservation* rsv,
 		}
 	}
 
-	if (cf_ll_size(&ll) != 0) {
-		as_result result;
-		as_result_init(&result);
+	bool send_failure = false;
 
-		int ret = as_aggr_process(_job->ns, rsv, &job->aggr_call, &ll,
-				(void*)&slice, &result);
+	if (cf_ll_size(&ll) != 0 && as_query_job_get_abandoned(_job) == 0) {
+		if (job->end_ns != 0 && cf_getns() >= job->end_ns) {
+			(void)as_query_manager_try_abandon_job(_job, AS_ERR_TIMEOUT);
+		}
+		else {
+			as_result result;
+			as_result_init(&result);
 
-		if (ret != 0) {
-			char* rs = as_module_err_string(ret);
+			int ret = as_aggr_process(_job->ns, rsv, &job->aggr_call, &ll,
+					(void*)&slice, &result);
 
-			if (result.value) {
-				as_string* lua_s = as_string_fromval(result.value);
-				char* lua_err = (char*)as_string_tostring(lua_s);
+			if (ret == AS_AGGR_TIMEOUT) {
+				(void)as_query_manager_try_abandon_job(_job, AS_ERR_TIMEOUT);
+			}
+			else if (ret != 0) {
+				if (as_query_manager_try_abandon_job(_job, AS_ERR_UNKNOWN)) {
+					char* rs = as_module_err_string(ret);
 
-				if (lua_err) {
-					size_t l_rs_len = strlen(rs);
+					if (result.value) {
+						as_string* lua_s = as_string_fromval(result.value);
+						char* lua_err = (char*)as_string_tostring(lua_s);
 
-					rs = cf_realloc(rs, l_rs_len + strlen(lua_err) + 4);
-					sprintf(&rs[l_rs_len], " : %s", lua_err);
+						if (lua_err) {
+							size_t l_rs_len = strlen(rs);
+
+							rs = cf_realloc(rs, l_rs_len + strlen(lua_err) + 4);
+							sprintf(&rs[l_rs_len], " : %s", lua_err);
+						}
+					}
+
+					cf_buf_builder_reset(bb);
+					cf_buf_builder_reserve(&bb, (int)sizeof(as_proto), NULL);
+
+					const as_val* v = (as_val*)as_string_new(rs, false);
+
+					aggr_query_add_val_response(&slice, v, false);
+					as_val_destroy(v);
+					cf_free(rs);
+					send_failure = true;
+				}
+			}
+			else if (slice.ostream_failed) {
+				if (as_query_manager_try_abandon_job(_job, AS_ERR_UNKNOWN)) {
+					char* rs = as_module_err_string(1);
+					cf_buf_builder_reset(bb);
+					cf_buf_builder_reserve(&bb, (int)sizeof(as_proto), NULL);
+
+					const as_val* v = (as_val*)as_string_new(rs, false);
+
+					aggr_query_add_val_response(&slice, v, false);
+					as_val_destroy(v);
+					cf_free(rs);
+					send_failure = true;
 				}
 			}
 
-			const as_val* v = (as_val*)as_string_new(rs, false);
-
-			aggr_query_add_val_response(&slice, v, false);
-			as_val_destroy(v);
-			cf_free(rs);
-			as_query_manager_abandon_job(_job, AS_ERR_UNKNOWN);
+			as_result_destroy(&result);
 		}
-		// TODO - hack for hotfix - replace eventually ...
-		else if (job->ostream_failed) {
-			char* rs = as_module_err_string(1); // TODO - anything better?
-			const as_val* v = (as_val*)as_string_new(rs, false);
-
-			aggr_query_add_val_response(&slice, v, false);
-			as_val_destroy(v);
-			cf_free(rs);
-			as_query_manager_abandon_job(_job, AS_ERR_UNKNOWN);
-		}
-
-		as_result_destroy(&result);
 	}
 
 	as_aggr_release_udata udata = { .ns = _job->ns, .tree = rsv->tree };
@@ -2723,7 +2849,9 @@ aggr_query_job_slice(as_query_job* _job, as_partition_reservation* rsv,
 	cf_ll_reduce(&ll, true, as_aggr_keys_release_cb, &udata);
 
 	if (bb->used_sz > sizeof(as_proto)) {
-		conn_query_job_send_response((conn_query_job*)job, bb->buf, bb->used_sz);
+		conn_query_job_send_response_ex((conn_query_job*)job, bb->buf,
+				bb->used_sz, job->end_ns,
+				send_failure ? CONN_SEND_AGGR_FAILURE : CONN_SEND_AGGR_SUCCESS);
 	}
 
 	*bb_r = bb;
@@ -2734,7 +2862,7 @@ aggr_query_job_finish(as_query_job* _job)
 {
 	aggr_query_job* job = (aggr_query_job*)_job;
 
-	conn_query_job_finish((conn_query_job*)job);
+	int abandoned = conn_query_job_finish_ex((conn_query_job*)job, job->end_ns);
 
 	if (job->aggr_call.def.arglist) {
 		as_list_destroy(job->aggr_call.def.arglist);
@@ -2743,7 +2871,7 @@ aggr_query_job_finish(as_query_job* _job)
 
 	as_namespace* ns = _job->ns;
 
-	switch (_job->abandoned) {
+	switch (abandoned) {
 	case 0:
 		as_incr_uint64(_job->si == NULL ? &ns->n_pi_query_aggr_complete
 										: &ns->n_si_query_aggr_complete);
@@ -2762,7 +2890,7 @@ aggr_query_job_finish(as_query_job* _job)
 	}
 
 	cf_debug(AS_QUERY, "finished aggregation query job %lu (%d)", _job->trid,
-			_job->abandoned);
+			abandoned);
 }
 
 static void
@@ -2801,6 +2929,9 @@ aggr_query_init(as_aggr_call* call, const as_transaction* tr)
 		return false;
 	}
 
+	// Pin engine choice for all slices of this query job to prevent mid-flight splits.
+	call->is_wasm = mod_wasm_has(call->def.filename);
+
 	call->aggr_hooks = as_transaction_has_where_clause(tr)
 			? &si_query_aggr_hooks
 			: &pi_query_aggr_hooks;
@@ -2824,7 +2955,13 @@ aggr_query_job_reduce_cb(as_index_ref* r_ref, int64_t bval, void* udata)
 	as_query_job* _job = (as_query_job*)job;
 	as_namespace* ns = _job->ns;
 
-	if (_job->abandoned != 0) {
+	if (as_query_job_get_abandoned(_job) != 0) {
+		as_record_done(r_ref, ns);
+		return false;
+	}
+
+	if (job->end_ns != 0 && cf_getns() >= job->end_ns) {
+		(void)as_query_manager_try_abandon_job(_job, AS_ERR_TIMEOUT);
 		as_record_done(r_ref, ns);
 		return false;
 	}
@@ -2919,7 +3056,24 @@ aggr_query_ostream_write(void* udata, as_val* val)
 		as_val_destroy(val);
 	}
 
-	return AS_STREAM_OK;
+	return (slice->ostream_failed ||
+				   as_query_job_get_abandoned((as_query_job*)slice->job) != 0)
+			? AS_STREAM_ERR
+			: AS_STREAM_OK;
+}
+
+static bool
+aggr_query_is_abandoned(void* udata)
+{
+	const aggr_query_slice* slice = (const aggr_query_slice*)udata;
+	return as_query_job_get_abandoned((const as_query_job*)slice->job) != 0;
+}
+
+static uint64_t
+aggr_query_deadline_ns(void* udata)
+{
+	const aggr_query_slice* slice = (const aggr_query_slice*)udata;
+	return slice->job->end_ns;
 }
 
 static bool
@@ -2951,23 +3105,20 @@ aggr_query_add_val_response(aggr_query_slice* slice, const as_val* val,
 			size + sizeof(as_msg) + sizeof(as_msg_op) + 7 + bb->used_sz >
 					PROTO_SIZE_MAX) {
 		cf_warning(AS_QUERY, "aggregation output too big (%u)", size);
-
-		// TODO - hack for hotfix - replace eventually ...
-		// (We'd like to return AS_STREAM_ERR from aggr_query_ostream_write()
-		// instead, but currently that has no effect.)
-		slice->job->ostream_failed = true;
+		slice->ostream_failed = true;
 		return;
 	}
 
 	as_msg_make_val_response_bufbuilder(val, slice->bb_r, size, success);
 	bb = *slice->bb_r;
 
-	conn_query_job* conn_job = (conn_query_job*)slice->job;
-
 	// If we exceed the proto size limit, send accumulated data back to client
 	// and reset the buf-builder to start a new proto.
 	if (bb->used_sz > QUERY_CHUNK_LIMIT) {
-		if (! conn_query_job_send_response(conn_job, bb->buf, bb->used_sz)) {
+		if (! conn_query_job_send_response_ex((conn_query_job*)slice->job,
+					bb->buf, bb->used_sz, slice->job->end_ns,
+					success ? CONN_SEND_AGGR_SUCCESS
+							: CONN_SEND_AGGR_FAILURE)) {
 			return;
 		}
 

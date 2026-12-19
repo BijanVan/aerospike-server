@@ -1,0 +1,42 @@
+default_configuration = "default"
+
+[diagnostics]
+slow_clang_tidy_checks = false
+
+[[rules]]
+patterns = ["modules/mod-wasm/build/**"]
+skip_function_body = true
+background_index = false
+lint = false
+format = false
+
+[[rules]]
+configuration = "default"
+patterns = ["modules/mod-wasm/**"]
+skip_function_body = false
+background_index = true
+lint = true
+format = true
+compile_commands = [
+  "${workspace}/modules/mod-wasm/build/default/compile_commands.json",
+  "${workspace}/modules/mod-wasm/build/default/guest/compile_commands.json",
+]
+
+[[rules]]
+configuration = "release"
+patterns = ["modules/mod-wasm/**"]
+skip_function_body = false
+background_index = true
+lint = true
+format = true
+compile_commands = [
+  "${workspace}/modules/mod-wasm/build/release/compile_commands.json",
+  "${workspace}/modules/mod-wasm/build/release/guest/compile_commands.json",
+]
+
+[[rules]]
+patterns = ["**/*"]
+skip_function_body = true
+background_index = false
+lint = false
+format = false

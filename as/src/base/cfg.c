@@ -219,6 +219,13 @@ cfg_set_defaults()
 	c->mod_lua.unsafe_lua_disabled = false;
 	strcpy(c->mod_lua.user_path, "/opt/aerospike/usr/udf/lua");
 
+	// Mod-wasm defaults.
+	c->mod_wasm.max_module_bytes = MOD_WASM_MAX_MODULE_BYTES_DEFAULT;
+	c->mod_wasm.slot_memory_limit = MOD_WASM_SLOT_MEMORY_LIMIT_DEFAULT;
+	c->mod_wasm.memory_budget = MOD_WASM_MEMORY_BUDGET_DEFAULT;
+	c->mod_wasm.max_modules = MOD_WASM_MAX_MODULES_DEFAULT;
+	c->mod_wasm.tick_ms = MOD_WASM_TICK_MS_DEFAULT;
+
 	// TODO - security set default config API?
 	// Security defaults.
 	c->sec_cfg.privilege_refresh_period =
@@ -253,6 +260,7 @@ typedef enum {
 	CASE_NETWORK_BEGIN,
 	CASE_NAMESPACE_BEGIN,
 	CASE_MOD_LUA_BEGIN,
+	CASE_MOD_WASM_BEGIN,
 	// Enterprise-only:
 	CASE_SECURITY_BEGIN,
 	CASE_XDR_BEGIN,
@@ -711,6 +719,13 @@ typedef enum {
 	CASE_MOD_LUA_ALLOW_UNSAFE_LUA,
 	CASE_MOD_LUA_USER_PATH,
 
+	// Mod-wasm options:
+	CASE_MOD_WASM_MAX_MODULE_BYTES,
+	CASE_MOD_WASM_SLOT_MEMORY_LIMIT,
+	CASE_MOD_WASM_MEMORY_BUDGET,
+	CASE_MOD_WASM_MAX_MODULES,
+	CASE_MOD_WASM_TICK,
+
 	// Security options:
 	CASE_SECURITY_DEFAULT_PASSWORD_FILE,
 	CASE_SECURITY_ENABLE_QUOTAS,
@@ -841,6 +856,7 @@ const cfg_opt GLOBAL_OPTS[] = {
 		{ "network",						CASE_NETWORK_BEGIN },
 		{ "namespace",						CASE_NAMESPACE_BEGIN },
 		{ "mod-lua",						CASE_MOD_LUA_BEGIN },
+		{ "mod-wasm",						CASE_MOD_WASM_BEGIN },
 		{ "security",						CASE_SECURITY_BEGIN },
 		{ "xdr",							CASE_XDR_BEGIN }
 };
@@ -1356,6 +1372,15 @@ const cfg_opt MOD_LUA_OPTS[] = {
 		{ "}",								CASE_CONTEXT_END }
 };
 
+const cfg_opt MOD_WASM_OPTS[] = {
+		{ "max-module-bytes",				CASE_MOD_WASM_MAX_MODULE_BYTES },
+		{ "slot-memory-limit",				CASE_MOD_WASM_SLOT_MEMORY_LIMIT },
+		{ "memory-budget",					CASE_MOD_WASM_MEMORY_BUDGET },
+		{ "max-modules",					CASE_MOD_WASM_MAX_MODULES },
+		{ "tick",							CASE_MOD_WASM_TICK },
+		{ "}",								CASE_CONTEXT_END }
+};
+
 const cfg_opt SECURITY_OPTS[] = {
 		{ "default-password-file",			CASE_SECURITY_DEFAULT_PASSWORD_FILE },
 		{ "enable-quotas",					CASE_SECURITY_ENABLE_QUOTAS },
@@ -1517,6 +1542,7 @@ const int NUM_NAMESPACE_STORAGE_ENCRYPTION_OPTS		= sizeof(NAMESPACE_STORAGE_ENCR
 const int NUM_NAMESPACE_SET_OPTS					= sizeof(NAMESPACE_SET_OPTS) / sizeof(cfg_opt);
 const int NUM_NAMESPACE_GEO2DSPHERE_WITHIN_OPTS		= sizeof(NAMESPACE_GEO2DSPHERE_WITHIN_OPTS) / sizeof(cfg_opt);
 const int NUM_MOD_LUA_OPTS							= sizeof(MOD_LUA_OPTS) / sizeof(cfg_opt);
+const int NUM_MOD_WASM_OPTS							= sizeof(MOD_WASM_OPTS) / sizeof(cfg_opt);
 const int NUM_SECURITY_OPTS							= sizeof(SECURITY_OPTS) / sizeof(cfg_opt);
 const int NUM_SECURITY_LDAP_OPTS					= sizeof(SECURITY_LDAP_OPTS) / sizeof(cfg_opt);
 const int NUM_SECURITY_LDAP_TOKEN_HASH_METHOD_OPTS	= sizeof(SECURITY_LDAP_TOKEN_HASH_METHOD_OPTS) / sizeof(cfg_opt);
@@ -1555,6 +1581,7 @@ typedef enum {
 	NETWORK, NETWORK_SERVICE, NETWORK_ADMIN, NETWORK_HEARTBEAT, NETWORK_FABRIC, NETWORK_INFO, NETWORK_TLS,
 	NAMESPACE, NAMESPACE_INDEX_TYPE_PMEM, NAMESPACE_INDEX_TYPE_FLASH, NAMESPACE_SINDEX_TYPE_PMEM, NAMESPACE_SINDEX_TYPE_FLASH, NAMESPACE_STORAGE_MEMORY, NAMESPACE_STORAGE_PMEM, NAMESPACE_STORAGE_DEVICE, NAMESPACE_SET, NAMESPACE_GEO2DSPHERE_WITHIN,
 	MOD_LUA,
+	MOD_WASM,
 	SECURITY, SECURITY_LDAP, SECURITY_LOG,
 	XDR, XDR_DC, XDR_DC_NAMESPACE,
 	// Must be last, use for sanity-checking:
@@ -1569,6 +1596,7 @@ const char* CFG_PARSER_STATES[] = {
 		"NETWORK", "NETWORK_SERVICE", "NETWORK_ADMIN", "NETWORK_HEARTBEAT", "NETWORK_FABRIC", "NETWORK_INFO", "NETWORK_TLS",
 		"NAMESPACE", "NAMESPACE_INDEX_TYPE_PMEM", "NAMESPACE_INDEX_TYPE_SSD", "NAMESPACE_SINDEX_TYPE_PMEM", "NAMESPACE_SINDEX_TYPE_FLASH", "NAMESPACE_STORAGE_MEMORY", "NAMESPACE_STORAGE_PMEM", "NAMESPACE_STORAGE_DEVICE", "NAMESPACE_SET", "NAMESPACE_GEO2DSPHERE_WITHIN",
 		"MOD_LUA",
+		"MOD_WASM",
 		"SECURITY", "SECURITY_LDAP", "SECURITY_LOG",
 		"XDR", "XDR_DC", "XDR_DC_NAMESPACE"
 };
@@ -1857,6 +1885,98 @@ static uint64_t
 cfg_u64(const cfg_line* p_line, uint64_t min, uint64_t max)
 {
 	uint64_t value = cfg_u64_no_checks(p_line);
+
+	if (min == 0) {
+		if (value > max) {
+			cf_crash_nostack(AS_CFG, "line %d :: %s must be <= %lu, not %lu",
+					p_line->num, p_line->name_tok, max, value);
+		}
+	}
+	else if (value < min || value > max) {
+		cf_crash_nostack(AS_CFG,
+				"line %d :: %s must be >= %lu and <= %lu, not %lu", p_line->num,
+				p_line->name_tok, min, max, value);
+	}
+
+	return value;
+}
+
+// Overflow-checked unsigned 64-bit parser requiring at least one leading digit
+// and supporting optional K/M/G/T/P (1024-based) suffixes.
+static uint64_t
+cfg_u64_checked(const cfg_line* p_line, uint64_t min, uint64_t max)
+{
+	const char* s = p_line->val_tok_1;
+
+	if (*s < '0' || *s > '9') {
+		cf_crash_nostack(AS_CFG,
+				"line %d :: %s must be an unsigned number, not %s", p_line->num,
+				p_line->name_tok, s);
+	}
+
+	uint64_t value = 0;
+
+	while (*s >= '0' && *s <= '9') {
+		uint64_t digit = (uint64_t)(*s - '0');
+
+		if (value > (UINT64_MAX - digit) / 10) {
+			cf_crash_nostack(AS_CFG,
+					"line %d :: %s value %s overflows uint64", p_line->num,
+					p_line->name_tok, p_line->val_tok_1);
+		}
+
+		value = (value * 10) + digit;
+		s++;
+	}
+
+	uint64_t mult = 1;
+
+	switch (*s) {
+	case '\0':
+		break;
+	case 'k':
+	case 'K':
+		mult = 1024ULL;
+		s++;
+		break;
+	case 'm':
+	case 'M':
+		mult = 1024ULL * 1024ULL;
+		s++;
+		break;
+	case 'g':
+	case 'G':
+		mult = 1024ULL * 1024ULL * 1024ULL;
+		s++;
+		break;
+	case 't':
+	case 'T':
+		mult = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+		s++;
+		break;
+	case 'p':
+	case 'P':
+		mult = 1024ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+		s++;
+		break;
+	default:
+		cf_crash_nostack(AS_CFG,
+				"line %d :: %s must be an unsigned number, not %s", p_line->num,
+				p_line->name_tok, p_line->val_tok_1);
+	}
+
+	if (*s != '\0') {
+		cf_crash_nostack(AS_CFG,
+				"line %d :: %s must be an unsigned number, not %s", p_line->num,
+				p_line->name_tok, p_line->val_tok_1);
+	}
+
+	if (mult > 1 && value > UINT64_MAX / mult) {
+		cf_crash_nostack(AS_CFG, "line %d :: %s value %s overflows uint64",
+				p_line->num, p_line->name_tok, p_line->val_tok_1);
+	}
+
+	value *= mult;
 
 	if (min == 0) {
 		if (value > max) {
@@ -2264,6 +2384,9 @@ as_config_init(const char* config_file)
 				break;
 			case CASE_MOD_LUA_BEGIN:
 				cfg_begin_context(&state, MOD_LUA);
+				break;
+			case CASE_MOD_WASM_BEGIN:
+				cfg_begin_context(&state, MOD_WASM);
 				break;
 			case CASE_SECURITY_BEGIN:
 				cfg_enterprise_only(&line);
@@ -4284,6 +4407,44 @@ as_config_init(const char* config_file)
 			case CASE_MOD_LUA_USER_PATH:
 				cfg_strcpy(&line, c->mod_lua.user_path,
 						sizeof(c->mod_lua.user_path));
+				break;
+			case CASE_CONTEXT_END:
+				cfg_end_context(&state);
+				break;
+			case CASE_NOT_FOUND:
+			default:
+				cfg_unknown_name_tok(&line);
+				break;
+			}
+			break;
+
+		//==================================================
+		// Parse mod-wasm context items.
+		//
+		case MOD_WASM:
+			switch (cfg_find_tok(line.name_tok, MOD_WASM_OPTS,
+					NUM_MOD_WASM_OPTS)) {
+			case CASE_MOD_WASM_MAX_MODULE_BYTES:
+				c->mod_wasm.max_module_bytes = cfg_u64_checked(&line,
+						MOD_WASM_MAX_MODULE_BYTES_MIN,
+						MOD_WASM_MAX_MODULE_BYTES_MAX);
+				break;
+			case CASE_MOD_WASM_SLOT_MEMORY_LIMIT:
+				c->mod_wasm.slot_memory_limit = cfg_u64_checked(&line,
+						MOD_WASM_SLOT_MEMORY_LIMIT_MIN,
+						MOD_WASM_SLOT_MEMORY_LIMIT_MAX);
+				break;
+			case CASE_MOD_WASM_MEMORY_BUDGET:
+				c->mod_wasm.memory_budget = cfg_u64_checked(&line, 0,
+						MOD_WASM_MEMORY_BUDGET_MAX);
+				break;
+			case CASE_MOD_WASM_MAX_MODULES:
+				c->mod_wasm.max_modules = (uint32_t)cfg_u64_checked(&line,
+						MOD_WASM_MAX_MODULES_MIN, MOD_WASM_MAX_MODULES_MAX);
+				break;
+			case CASE_MOD_WASM_TICK:
+				c->mod_wasm.tick_ms = (uint32_t)cfg_u64_checked(&line,
+						MOD_WASM_TICK_MS_MIN, MOD_WASM_TICK_MS_MAX);
 				break;
 			case CASE_CONTEXT_END:
 				cfg_end_context(&state);

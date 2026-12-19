@@ -815,7 +815,8 @@ as_msg_send_fin(cf_socket* sock, uint32_t result_code)
 
 // Send a blocking "fin" message with a specified timeout.
 size_t
-as_msg_send_fin_timeout(cf_socket* sock, uint32_t result_code, int32_t timeout)
+as_msg_send_fin_ex(cf_socket* sock, uint32_t result_code, int32_t timeout,
+		uint64_t deadline_ns, bool (*is_cancelled)(void*), void* cancel_udata)
 {
 	cl_msg msgp;
 
@@ -841,14 +842,30 @@ as_msg_send_fin_timeout(cf_socket* sock, uint32_t result_code, int32_t timeout)
 
 	as_msg_swap_header(m);
 
-	if (cf_socket_send_all(sock, (uint8_t*)&msgp, sizeof(msgp), MSG_NOSIGNAL,
-				timeout) < 0) {
+	if (cf_socket_send_all_ex(sock, (uint8_t*)&msgp, sizeof(msgp), MSG_NOSIGNAL,
+				timeout, deadline_ns, is_cancelled, cancel_udata) < 0) {
+		int saved_errno = errno;
 		cf_warning(AS_PROTO, "send error - fd %d %s", CSFD(sock),
-				cf_strerror(errno));
+				cf_strerror(saved_errno));
+		errno = saved_errno;
 		return 0;
 	}
 
 	return sizeof(cl_msg);
+}
+
+size_t
+as_msg_send_fin_deadline(cf_socket* sock, uint32_t result_code, int32_t timeout,
+		uint64_t deadline_ns)
+{
+	return as_msg_send_fin_ex(sock, result_code, timeout, deadline_ns, NULL,
+			NULL);
+}
+
+size_t
+as_msg_send_fin_timeout(cf_socket* sock, uint32_t result_code, int32_t timeout)
+{
+	return as_msg_send_fin_deadline(sock, result_code, timeout, 0);
 }
 
 //==========================================================

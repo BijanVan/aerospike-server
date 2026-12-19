@@ -105,6 +105,7 @@ typedef enum {
 	AS_TRUNCATE,
 	AS_TSVC,
 	AS_UDF,
+	AS_WASM,
 	AS_XDR,
 	AS_XDR_CLIENT,
 	AS_MASKING,

@@ -46,8 +46,10 @@
 #include "dynbuf.h"
 #include "jansson.h"
 #include "log.h"
+#include "shash.h"
 
 #include "base/cfg.h"
+#include "base/mod_wasm.h"
 #include "base/smd.h"
 #include "base/thr_info.h"
 
@@ -56,6 +58,7 @@
 //
 
 #define LUA_TYPE_STR "LUA"
+#define WASM_TYPE_STR "WASM"
 
 #define MAX_USER_PATH_SZ 256 // from g_config.mod_lua.user_path
 #define MAX_FILE_NAME_SZ 128
@@ -63,10 +66,30 @@
 
 #define MAX_UDF_CONTENT_LENGTH (1024 * 1024)
 
+#define UDF_CACHED_TYPE_LUA 0U
+#define UDF_CACHED_TYPE_WASM 1U
+
 typedef struct udf_get_data_s {
 	cf_dyn_buf* db;
 	bool done;
 } udf_get_data_t;
+
+typedef struct udf_put_check_s {
+	const char* filename;
+	const char* stem;
+	bool is_wasm;
+	bool conflict_found;
+	uint64_t other_smd_bytes;
+	uint64_t existing_smd_bytes;
+} udf_put_check_t;
+
+//==========================================================
+// Globals.
+//
+
+// Validated SMD JSON "type" cache (filename -> UDF_CACHED_TYPE_*), accessed
+// exclusively under smd_lock() from udf_cask_smd_accept_cb and udf_cask_smd_get_all_cb.
+static cf_shash* g_udf_type_cache = NULL;
 
 //==========================================================
 // Forward declarations.
@@ -76,6 +99,7 @@ typedef struct udf_get_data_s {
 static void udf_cask_smd_accept_cb(const cf_vector* items,
 		as_smd_accept_type accept_type);
 static void udf_cask_smd_get_all_cb(const cf_vector* items, void* udata);
+static void udf_cask_put_check_cb(const cf_vector* items, void* udata);
 
 // File utilities.
 static uint8_t* file_read(const char* filename, size_t* p_sz, int* err);
@@ -89,7 +113,120 @@ static void file_remove(const char* filename);
 static inline bool
 is_valid_udf_type(const char* type)
 {
-	return strcmp(type, LUA_TYPE_STR) == 0;
+	return strcmp(type, LUA_TYPE_STR) == 0 || strcmp(type, WASM_TYPE_STR) == 0;
+}
+
+static inline bool
+is_allowed_sandbox_udf(const char* filename)
+{
+	return udf_filename_has_ext(filename, ".lua") ||
+			udf_filename_has_ext(filename, ".wasm");
+}
+
+static inline bool
+udf_extract_stem(const char* filename, char* out_stem, size_t out_cap)
+{
+	const char* dot = strrchr(filename, '.');
+
+	if (dot == NULL || dot == filename) {
+		return false;
+	}
+
+	size_t stem_len = (size_t)(dot - filename);
+
+	if (stem_len >= out_cap) {
+		return false;
+	}
+
+	memcpy(out_stem, filename, stem_len);
+	out_stem[stem_len] = '\0';
+	return true;
+}
+
+static bool
+parse_strict_u32(const char* s, uint32_t* out)
+{
+	if (s == NULL || *s < '0' || *s > '9') {
+		return false;
+	}
+
+	uint64_t val = 0;
+
+	while (*s >= '0' && *s <= '9') {
+		val = (val * 10) + (uint64_t)(*s - '0');
+
+		if (val > UINT32_MAX) {
+			return false;
+		}
+
+		s++;
+	}
+
+	if (*s != '\0') {
+		return false;
+	}
+
+	*out = (uint32_t)val;
+	return true;
+}
+
+static void
+udf_type_cache_set(const char* filename, uint8_t cached_type)
+{
+	if (g_udf_type_cache == NULL) {
+		return;
+	}
+
+	char key[MAX_FILE_NAME_SZ] = { 0 };
+	size_t len = strlen(filename);
+
+	if (len >= sizeof(key)) {
+		return;
+	}
+
+	memcpy(key, filename, len);
+	cf_shash_put(g_udf_type_cache, key, &cached_type);
+}
+
+static void
+udf_type_cache_delete(const char* filename)
+{
+	if (g_udf_type_cache == NULL) {
+		return;
+	}
+
+	char key[MAX_FILE_NAME_SZ] = { 0 };
+	size_t len = strlen(filename);
+
+	if (len >= sizeof(key)) {
+		return;
+	}
+
+	memcpy(key, filename, len);
+	cf_shash_delete(g_udf_type_cache, key);
+}
+
+static const char*
+udf_type_cache_lookup(const char* filename)
+{
+	if (g_udf_type_cache != NULL) {
+		char key[MAX_FILE_NAME_SZ] = { 0 };
+		size_t len = strlen(filename);
+
+		if (len < sizeof(key)) {
+			memcpy(key, filename, len);
+			uint8_t cached_type = UDF_CACHED_TYPE_LUA;
+
+			if (cf_shash_get(g_udf_type_cache, key, &cached_type) ==
+					CF_SHASH_OK) {
+				return cached_type == UDF_CACHED_TYPE_WASM ? WASM_TYPE_STR
+														   : LUA_TYPE_STR;
+			}
+		}
+	}
+
+	return udf_filename_has_ext(filename, ".wasm") ? WASM_TYPE_STR
+												   : LUA_TYPE_STR;
 }
 
 //==========================================================
@@ -127,6 +264,9 @@ udf_cask_init(void)
 
 	closedir(dir);
 
+	g_udf_type_cache = cf_shash_create(cf_shash_fn_zstr, MAX_FILE_NAME_SZ,
+			sizeof(uint8_t), 128, false);
+
 	as_smd_module_load(AS_SMD_MODULE_UDF, udf_cask_smd_accept_cb, NULL, NULL);
 }
 
@@ -151,6 +291,8 @@ udf_cask_info_clear_cache(as_info_cmd_args* args)
 	as_module_update(&mod_lua, &e);
 
 	mod_lua_unlock(&mod_lua);
+
+	as_module_update(&mod_wasm, &e);
 
 	as_info_respond_ok(out);
 }
@@ -202,8 +344,12 @@ udf_cask_info_get(as_info_cmd_args* args)
 
 		// Note - removed "gen" field (unused by client) in 5.8.
 
+		const char* type_str = udf_filename_has_ext(filename, ".wasm")
+				? WASM_TYPE_STR
+				: LUA_TYPE_STR;
+
 		cf_dyn_buf_append_string(out, "type=");
-		cf_dyn_buf_append_string(out, LUA_TYPE_STR);
+		cf_dyn_buf_append_string(out, type_str);
 		cf_dyn_buf_append_string(out, ";content=");
 		cf_dyn_buf_append_buf(out, content, content_len);
 		cf_dyn_buf_append_string(out, ";");
@@ -275,7 +421,7 @@ udf_cask_info_put(as_info_cmd_args* args)
 	}
 
 	// Leading-dot is already rejected by udf_filename_is_valid.
-	char* dot = strchr(filename, '.');
+	char* dot = strrchr(filename, '.');
 
 	if (dot == NULL || strlen(dot) == 1) {
 		// Invalid - no dot, OR dot at end.
@@ -284,12 +430,42 @@ udf_cask_info_put(as_info_cmd_args* args)
 		return;
 	}
 
-	// Allowlist: with the sandbox on, only .lua UDFs are accepted. Catches
-	// SONAME shapes (foo.so.1) and any other extension a ".so" denylist would
-	// miss. Case-sensitive (see udf_filename_has_ext below) - foo.LUA is
-	// rejected here rather than persisted and silently failing at invocation.
+	char udf_type[16] = { 0 };
+	int udf_type_len = (int)sizeof(udf_type);
+
+	int pg = as_info_parameter_get(params, "udf-type", udf_type, &udf_type_len);
+
+	if (pg == -1) {
+		// Default is LUA.
+		strcpy(udf_type, LUA_TYPE_STR);
+	}
+	else if (pg == -2) {
+		cf_warning(AS_UDF, "udf-put: udf-type parameter too long");
+		cf_dyn_buf_append_string(out, "error=invalid_udf_type");
+		return;
+	}
+	else if (! is_valid_udf_type(udf_type)) {
+		cf_warning(AS_UDF, "invalid udf-type %s", udf_type);
+		cf_dyn_buf_append_string(out, "error=invalid_udf_type");
+		return;
+	}
+
+	bool is_wasm_ext = udf_filename_has_ext(filename, ".wasm");
+	bool is_wasm_type = (strcmp(udf_type, WASM_TYPE_STR) == 0);
+
+	if (is_wasm_type != is_wasm_ext) {
+		cf_warning(AS_UDF, "udf-put: udf-type %s does not match filename %s",
+				udf_type, filename);
+		cf_dyn_buf_append_string(out, "error=invalid_udf_type");
+		return;
+	}
+
+	// Allowlist: with the sandbox on, only .lua and .wasm UDFs are accepted.
+	// Catches SONAME shapes (foo.so.1) and any other extension a ".so" denylist
+	// would miss. Case-sensitive (see udf_filename_has_ext) - foo.LUA/foo.WASM
+	// are rejected here rather than persisted and silently failing at invocation.
 	if (g_config.mod_lua.unsafe_lua_disabled &&
-			! udf_filename_has_ext(filename, ".lua")) {
+			! is_allowed_sandbox_udf(filename)) {
 		cf_warning(AS_UDF, "udf-put: unsafe Lua disabled: %s", filename);
 		cf_dyn_buf_append_string(out, "error=unsafe_lua_disabled");
 		return;
@@ -305,33 +481,63 @@ udf_cask_info_put(as_info_cmd_args* args)
 		return;
 	}
 
-	char udf_type[16];
-	int udf_type_len = (int)sizeof(udf_type);
+	char stem[MAX_FILE_NAME_SZ];
 
-	int pg = as_info_parameter_get(params, "udf-type", udf_type, &udf_type_len);
-
-	if (pg == -1) {
-		// Default is LUA.
-		strcpy(udf_type, LUA_TYPE_STR);
+	if (! udf_extract_stem(filename, stem, sizeof(stem))) {
+		cf_warning(AS_UDF, "udf-put: invalid stem for %s", filename);
+		cf_dyn_buf_append_string(out, "error=invalid_filename");
+		return;
 	}
-	else if (pg == -2 || ! is_valid_udf_type(udf_type)) {
-		cf_warning(AS_UDF, "invalid udf-type %s", udf_type);
-		cf_dyn_buf_append_string(out, "error=invalid_udf_type");
+
+	// Best-effort stem conflict check and aggregate SMD size accounting.
+	udf_put_check_t put_check = {
+		.filename = filename,
+		.stem = stem,
+		.is_wasm = is_wasm_ext,
+		.conflict_found = (! is_wasm_ext && mod_wasm_has(stem)),
+		.other_smd_bytes = 0,
+		.existing_smd_bytes = 0,
+	};
+
+	if (put_check.conflict_found) {
+		cf_warning(AS_UDF, "udf-put: stem conflict registering %s", filename);
+		cf_dyn_buf_append_string(out, "error=stem_conflict");
+		return;
+	}
+
+	as_smd_get_all(AS_SMD_MODULE_UDF, udf_cask_put_check_cb, &put_check);
+
+	if (put_check.conflict_found) {
+		cf_warning(AS_UDF, "udf-put: stem conflict registering %s", filename);
+		cf_dyn_buf_append_string(out, "error=stem_conflict");
 		return;
 	}
 
 	uint32_t len32;
 
-	if (cf_str_atoi_u32(content_len, &len32) != 0 || len32 % 4 != 0) {
+	if (! parse_strict_u32(content_len, &len32) || len32 == 0 ||
+			len32 % 4 != 0) {
 		cf_warning(AS_UDF, "invalid content-len %s", content_len);
 		cf_dyn_buf_append_string(out, "error=invalid_content_len");
 		return;
 	}
 
-	uint32_t sz32 = len32 + 1;
+	uint64_t max_decoded = is_wasm_ext ? g_config.mod_wasm.max_module_bytes
+									   : (uint64_t)MAX_UDF_CONTENT_LENGTH;
+	uint64_t decoded_bound = ((uint64_t)(len32 / 4)) * 3ULL;
 
-	char* content = (char*)cf_malloc((size_t)sz32);
-	int i_content_len = (int)sz32;
+	if (decoded_bound > max_decoded + 2ULL) {
+		cf_warning(AS_UDF, "%s file encoded size:%u exceeds max %lu bytes",
+				is_wasm_ext ? "wasm" : "lua", len32, max_decoded);
+		cf_dyn_buf_append_string(out,
+				is_wasm_ext ? "error=invalid_udf_content_len"
+							: "error=invalid_udf_content_len,>1M");
+		return;
+	}
+
+	size_t sz = (size_t)len32 + 1;
+	char* content = (char*)cf_malloc(sz);
+	int i_content_len = (int)sz;
 
 	if (as_info_parameter_get(params, "content", content, &i_content_len) != 0 ||
 			(uint32_t)i_content_len != len32) {
@@ -343,14 +549,6 @@ udf_cask_info_put(as_info_cmd_args* args)
 
 	uint32_t encoded_len = len32;
 	uint32_t decoded_len = cf_b64_decoded_buf_size(encoded_len);
-
-	if (decoded_len > MAX_UDF_CONTENT_LENGTH) {
-		cf_warning(AS_UDF, "lua file size:%d > 1MB", decoded_len);
-		cf_dyn_buf_append_string(out, "error=invalid_udf_content_len,>1M");
-		cf_free(content);
-		return;
-	}
-
 	char* decoded_str = cf_malloc(decoded_len);
 
 	if (! cf_b64_validate_and_decode(content, encoded_len,
@@ -362,9 +560,20 @@ udf_cask_info_put(as_info_cmd_args* args)
 		return;
 	}
 
+	if ((uint64_t)decoded_len > max_decoded) {
+		cf_warning(AS_UDF, "%s file size:%u > %lu",
+				is_wasm_ext ? "wasm" : "lua", decoded_len, max_decoded);
+		cf_dyn_buf_append_string(out,
+				is_wasm_ext ? "error=invalid_udf_content_len"
+							: "error=invalid_udf_content_len,>1M");
+		cf_free(decoded_str);
+		cf_free(content);
+		return;
+	}
+
 	as_module_error err;
-	int rv = as_module_validate(&mod_lua, NULL, filename, decoded_str,
-			decoded_len, &err);
+	int rv = as_module_validate(is_wasm_ext ? &mod_wasm : &mod_lua, NULL,
+			filename, decoded_str, decoded_len, &err);
 
 	cf_free(decoded_str);
 
@@ -412,12 +621,42 @@ udf_cask_info_put(as_info_cmd_args* args)
 
 	json_decref(udf_obj);
 
+	if (udf_obj_str == NULL) {
+		cf_warning(AS_UDF, "could not serialize UDF JSON object");
+		cf_dyn_buf_append_string(out, "error=json_error");
+		return;
+	}
+
+	size_t new_smd_bytes = strlen(udf_obj_str);
+
+	if (put_check.other_smd_bytes + (uint64_t)new_smd_bytes >
+					AS_SMD_UDF_MAX_TOTAL_VALUE_BYTES &&
+			! (put_check.existing_smd_bytes > 0 &&
+					(uint64_t)new_smd_bytes <= put_check.existing_smd_bytes)) {
+		cf_warning(AS_UDF,
+				"UDF module %s/%s would exceed aggregate SMD UDF size limit (%lu + %zu > %llu)",
+				g_config.mod_lua.user_path, filename, put_check.other_smd_bytes,
+				new_smd_bytes, AS_SMD_UDF_MAX_TOTAL_VALUE_BYTES);
+		cf_dyn_buf_append_string(out, "error=invalid_udf_content_len");
+		cf_free(udf_obj_str);
+		return;
+	}
+
 	cf_debug(AS_UDF, "created json object %s", udf_obj_str);
 
-	if (as_smd_set_blocking(AS_SMD_MODULE_UDF, filename, udf_obj_str, 0)) {
+	as_smd_set_status smd_status = as_smd_set_blocking_ex(AS_SMD_MODULE_UDF,
+			filename, udf_obj_str, 0);
+
+	if (smd_status == AS_SMD_SET_OK) {
 		cf_info(AS_UDF, "UDF module %s/%s registered",
 				g_config.mod_lua.user_path, filename);
 		as_info_respond_ok(out);
+	}
+	else if (smd_status == AS_SMD_SET_REJECTED) {
+		cf_warning(AS_UDF,
+				"UDF module %s/%s registration rejected by SMD admission",
+				g_config.mod_lua.user_path, filename);
+		cf_dyn_buf_append_string(out, "error=invalid_udf_content_len");
 	}
 	else {
 		cf_warning(AS_UDF, "UDF module %s/%s registration timed out",
@@ -495,28 +734,38 @@ udf_cask_smd_accept_cb(const cf_vector* items, as_smd_accept_type accept_type)
 			continue;
 		}
 
+		bool is_wasm = udf_filename_has_ext(item->key, ".wasm");
+
 		// Remove (never at startup).
 		if (item->value == NULL) {
 			cf_assert(accept_type != AS_SMD_ACCEPT_OPT_START, AS_UDF,
 					"got smd tombstone at startup");
 
-			mod_lua_wrlock(&mod_lua);
-
-			file_remove(item->key);
+			udf_type_cache_delete(item->key);
 
 			as_module_event e = { .type = AS_MODULE_EVENT_FILE_REMOVE,
 				.data.filename = item->key };
 
-			as_module_update(&mod_lua, &e);
+			mod_lua_wrlock(&mod_lua);
+
+			file_remove(item->key);
+
+			if (! is_wasm) {
+				as_module_update(&mod_lua, &e);
+			}
 
 			mod_lua_unlock(&mod_lua);
+
+			if (is_wasm) {
+				as_module_update(&mod_wasm, &e);
+			}
 
 			continue;
 		}
 		// else - set (startup and runtime).
 
 		if (g_config.mod_lua.unsafe_lua_disabled &&
-				! udf_filename_has_ext(item->key, ".lua")) {
+				! is_allowed_sandbox_udf(item->key)) {
 			cf_warning(AS_UDF,
 					"ignoring SMD UDF item (unsafe Lua disabled): %s (accept_type %d)",
 					item->key, accept_type);
@@ -531,23 +780,74 @@ udf_cask_smd_accept_cb(const cf_vector* items, as_smd_accept_type accept_type)
 					"failed to parse UDF \"%s\" with JSON error: %s ; source: %s ; line: %d ; column: %d ; position: %d",
 					item->key, json_error.text, json_error.source,
 					json_error.line, json_error.column, json_error.position);
+			udf_type_cache_delete(item->key);
+			if (is_wasm) {
+				mod_wasm_file_failed(item->key, "failed to parse SMD JSON");
+			}
 			continue;
 		}
+
+		json_t* type_obj = json_object_get(item_obj, "type");
+		const char* json_type = json_string_value(type_obj);
+		uint8_t cached_type = is_wasm ? UDF_CACHED_TYPE_WASM
+									  : UDF_CACHED_TYPE_LUA;
+
+		if (json_type != NULL && is_valid_udf_type(json_type)) {
+			cached_type = (strcmp(json_type, WASM_TYPE_STR) == 0)
+					? UDF_CACHED_TYPE_WASM
+					: UDF_CACHED_TYPE_LUA;
+		}
+
+		udf_type_cache_set(item->key, cached_type);
 
 		json_t* content64_obj = json_object_get(item_obj, "content64");
 		const char* content = json_string_value(content64_obj);
 
-		uint32_t encoded_len = strlen(content);
+		if (content == NULL) {
+			cf_warning(AS_UDF, "missing content64 string for %s", item->key);
+			if (is_wasm) {
+				mod_wasm_file_failed(item->key, "missing content64 in SMD item");
+			}
+			json_decref(item_obj);
+			continue;
+		}
+
+		size_t encoded_sz = strlen(content);
+		uint64_t max_decoded = is_wasm ? g_config.mod_wasm.max_module_bytes
+									   : (uint64_t)MAX_UDF_CONTENT_LENGTH;
+
+		if (encoded_sz == 0 || encoded_sz % 4 != 0 ||
+				encoded_sz > UINT32_MAX ||
+				((uint64_t)(encoded_sz / 4)) * 3ULL > max_decoded + 2ULL) {
+			cf_warning(AS_UDF, "invalid or oversized base64 content for %s",
+					item->key);
+			if (is_wasm) {
+				mod_wasm_file_failed(item->key,
+						"invalid or oversized base64 content in SMD item");
+			}
+			json_decref(item_obj);
+			continue;
+		}
+
+		uint32_t encoded_len = (uint32_t)encoded_sz;
 		uint32_t decoded_len = cf_b64_decoded_buf_size(encoded_len);
 		char* decoded_str = cf_malloc(decoded_len);
 
 		if (! cf_b64_validate_and_decode(content, encoded_len,
-					(uint8_t*)decoded_str, &decoded_len)) {
+					(uint8_t*)decoded_str, &decoded_len) ||
+				(uint64_t)decoded_len > max_decoded) {
 			cf_warning(AS_UDF, "invalid base64 content for %s", item->key);
+			if (is_wasm) {
+				mod_wasm_file_failed(item->key,
+						"invalid base64 content in SMD item");
+			}
 			cf_free(decoded_str);
 			json_decref(item_obj);
 			continue;
 		}
+
+		as_module_event e = { .type = AS_MODULE_EVENT_FILE_ADD,
+			.data.filename = item->key };
 
 		mod_lua_wrlock(&mod_lua);
 
@@ -556,14 +856,66 @@ udf_cask_smd_accept_cb(const cf_vector* items, as_smd_accept_type accept_type)
 		cf_free(decoded_str);
 		json_decref(item_obj);
 
-		if (rv) {
-			as_module_event e = { .type = AS_MODULE_EVENT_FILE_ADD,
-				.data.filename = item->key };
-
+		if (rv && ! is_wasm) {
 			as_module_update(&mod_lua, &e);
 		}
 
 		mod_lua_unlock(&mod_lua);
+
+		if (is_wasm) {
+			if (rv) {
+				// Compile/publish outside mod_lua_wrlock; note SMD accept still
+				// executes under smd_lock().
+				as_module_update(&mod_wasm, &e);
+			}
+			else {
+				mod_wasm_file_failed(item->key,
+						"failed to write wasm file to disk");
+			}
+		}
+	}
+}
+
+static void
+udf_cask_put_check_cb(const cf_vector* items, void* udata)
+{
+	udf_put_check_t* check = (udf_put_check_t*)udata;
+
+	for (uint32_t i = 0; i < cf_vector_size(items); i++) {
+		as_smd_item* item = cf_vector_get_ptr(items, i);
+
+		if (item->value == NULL) {
+			continue;
+		}
+
+		if (strcmp(item->key, check->filename) == 0) {
+			check->existing_smd_bytes = (uint64_t)strlen(item->value);
+			continue;
+		}
+
+		check->other_smd_bytes += (uint64_t)strlen(item->value);
+
+		if (check->conflict_found) {
+			continue;
+		}
+
+		if (strlen(item->key) >= MAX_FILE_NAME_SZ ||
+				! udf_filename_is_valid(item->key)) {
+			continue;
+		}
+
+		char item_stem[MAX_FILE_NAME_SZ];
+
+		if (! udf_extract_stem(item->key, item_stem, sizeof(item_stem))) {
+			continue;
+		}
+
+		bool item_is_wasm = udf_filename_has_ext(item->key, ".wasm");
+
+		if (strcmp(item_stem, check->stem) == 0 &&
+				item_is_wasm != check->is_wasm) {
+			check->conflict_found = true;
+		}
 	}
 }
 
@@ -589,6 +941,8 @@ udf_cask_smd_get_all_cb(const cf_vector* items, void* udata)
 			continue;
 		}
 
+		const char* type_str = udf_type_cache_lookup(item->key);
+
 		cf_dyn_buf_append_string(out, "filename=");
 		cf_dyn_buf_append_string(out, item->key);
 		cf_dyn_buf_append_string(out, ",");
@@ -607,7 +961,7 @@ udf_cask_smd_get_all_cb(const cf_vector* items, void* udata)
 		cf_dyn_buf_append_string(out, "hash=");
 		cf_dyn_buf_append_buf(out, (uint8_t*)hex_buf, CF_SHA_DIGEST_LENGTH * 2);
 		cf_dyn_buf_append_string(out, ",type=");
-		cf_dyn_buf_append_string(out, LUA_TYPE_STR);
+		cf_dyn_buf_append_string(out, type_str);
 		cf_dyn_buf_append_string(out, ";");
 	}
 
@@ -622,10 +976,16 @@ static uint8_t*
 file_read(const char* filename, size_t* p_sz, int* err)
 {
 	char file_path[MAX_FILE_PATH_SZ];
+	int n = snprintf(file_path, sizeof(file_path), "%s/%s",
+			g_config.mod_lua.user_path, filename);
 
-	sprintf(file_path, "%s/%s", g_config.mod_lua.user_path, filename);
+	if (n < 0 || (size_t)n >= sizeof(file_path)) {
+		cf_warning(AS_UDF, "file path too long for %s", filename);
+		*err = -1;
+		return NULL;
+	}
 
-	FILE* file = fopen(file_path, "r");
+	FILE* file = fopen(file_path, "rb");
 
 	if (file == NULL) {
 		cf_warning(AS_UDF, "failed to open file %s: %s", file_path,
@@ -680,25 +1040,59 @@ static bool
 file_write(const char* filename, const uint8_t* buf, size_t sz)
 {
 	char file_path[MAX_FILE_PATH_SZ];
+	// Leading-dot template cannot collide with any valid UDF registration
+	// (udf_filename_is_valid rejects leading '.') and mkstemp uses O_EXCL.
+	char tmp_path[MAX_USER_PATH_SZ + 32];
+	int n1 = snprintf(file_path, sizeof(file_path), "%s/%s",
+			g_config.mod_lua.user_path, filename);
+	int n2 = snprintf(tmp_path, sizeof(tmp_path), "%s/.udf.tmp.XXXXXX",
+			g_config.mod_lua.user_path);
 
-	sprintf(file_path, "%s/%s", g_config.mod_lua.user_path, filename);
+	if (n1 < 0 || (size_t)n1 >= sizeof(file_path) || n2 < 0 ||
+			(size_t)n2 >= sizeof(tmp_path)) {
+		cf_warning(AS_UDF, "file path too long for %s", filename);
+		return false;
+	}
 
-	FILE* file = fopen(file_path, "w");
+	int fd = mkstemp(tmp_path);
+
+	if (fd < 0) {
+		cf_warning(AS_UDF, "failed to create temp file for %s: %s", file_path,
+				cf_strerror(errno));
+		return false;
+	}
+
+	FILE* file = fdopen(fd, "wb");
 
 	if (file == NULL) {
-		cf_warning(AS_UDF, "failed to open file %s: %s", file_path,
+		cf_warning(AS_UDF, "failed to wrap temp file %s: %s", tmp_path,
 				cf_strerror(errno));
+		close(fd);
+		unlink(tmp_path);
 		return false;
 	}
 
-	if (fwrite(buf, sizeof(char), sz, file) != sz) {
-		cf_warning(AS_UDF, "failed file write for %s: %s", file_path,
+	if (sz > 0 && fwrite(buf, 1, sz, file) != sz) {
+		cf_warning(AS_UDF, "failed file write for %s: %s", tmp_path,
 				cf_strerror(errno));
 		fclose(file);
+		unlink(tmp_path);
 		return false;
 	}
 
-	fclose(file);
+	if (fclose(file) != 0) {
+		cf_warning(AS_UDF, "failed file close for %s: %s", tmp_path,
+				cf_strerror(errno));
+		unlink(tmp_path);
+		return false;
+	}
+
+	if (rename(tmp_path, file_path) != 0) {
+		cf_warning(AS_UDF, "failed atomic rename %s -> %s: %s", tmp_path,
+				file_path, cf_strerror(errno));
+		unlink(tmp_path);
+		return false;
+	}
 
 	return true;
 }
@@ -707,8 +1101,16 @@ static void
 file_remove(const char* filename)
 {
 	char file_path[MAX_FILE_PATH_SZ];
+	int n = snprintf(file_path, sizeof(file_path), "%s/%s",
+			g_config.mod_lua.user_path, filename);
 
-	sprintf(file_path, "%s/%s", g_config.mod_lua.user_path, filename);
+	if (n < 0 || (size_t)n >= sizeof(file_path)) {
+		cf_warning(AS_UDF, "file path too long to remove %s", filename);
+		return;
+	}
 
-	unlink(file_path);
+	if (unlink(file_path) != 0 && errno != ENOENT) {
+		cf_warning(AS_UDF, "failed to remove file %s: %s", file_path,
+				cf_strerror(errno));
+	}
 }
