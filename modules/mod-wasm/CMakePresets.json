@@ -41,6 +41,15 @@
             }
         },
         {
+            "name": "server-release",
+            "displayName": "Server Release (no tests or WASI guests)",
+            "inherits": "release",
+            "cacheVariables": {
+                "BUILD_TESTING": "OFF",
+                "MOD_WASM_BUILD_GUESTS": "OFF"
+            }
+        },
+        {
             "name": "asan",
             "displayName": "AddressSanitizer + UBSan (Debug)",
             "inherits": "debug",
@@ -66,28 +75,27 @@
     "buildPresets": [
         {
             "name": "default",
-            "configurePreset": "default",
-            "jobs": 14
+            "configurePreset": "default"
         },
         {
             "name": "debug",
-            "configurePreset": "debug",
-            "jobs": 14
+            "configurePreset": "debug"
         },
         {
             "name": "release",
-            "configurePreset": "release",
-            "jobs": 14
+            "configurePreset": "release"
+        },
+        {
+            "name": "server-release",
+            "configurePreset": "server-release"
         },
         {
             "name": "asan",
-            "configurePreset": "asan",
-            "jobs": 14
+            "configurePreset": "asan"
         },
         {
             "name": "tsan",
-            "configurePreset": "tsan",
-            "jobs": 14
+            "configurePreset": "tsan"
         }
     ],
     "testPresets": [

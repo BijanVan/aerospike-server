@@ -17,9 +17,13 @@ and reliable data storage with elastic server properties.
 
 %define _topdir pkg/dist
 %define __spec_install_post /usr/lib/rpm/brp-compress
+%global __provides_exclude_from ^/usr/lib/aerospike/mod-wasm/.*$
+%global __requires_exclude ^(libwasmtime\\.so|libstdc\\+\\+\\.so\\.6|libgcc_s\\.so\\.1).*$
 %package server-@EDITION@
 Summary: Aerospike server
 Group: Applications
+Requires(pre): /usr/sbin/groupadd
+Requires(pre): /usr/sbin/useradd
 %description server-@EDITION@
 This package contains all of the code for running the Aerospike server.
 

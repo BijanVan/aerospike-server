@@ -54,8 +54,8 @@ endif
 	$(MAKE) -C $(CF)
 	$(MAKE) -C $(MOD_LUA) CF=$(CF) COMMON=$(COMMON) LUAMOD=$(LUAMOD) EXT_CFLAGS="$(EXT_CFLAGS)" TARGET_SERVER=1 OS=$(UNAME)
 
-S2_FLAGS = -DCMAKE_CXX_STANDARD=17 -DCMAKE_BUILD_TYPE=RelWithDebInfo
-JSON_SCHEMA_FLAGS = -DCMAKE_CXX_STANDARD=17 -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=$(JSON_PATH)/installation
+S2_FLAGS = -DCMAKE_CXX_STANDARD=17 -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE)
+JSON_SCHEMA_FLAGS = -DCMAKE_CXX_STANDARD=17 -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) -DCMAKE_PREFIX_PATH=$(JSON_PATH)/installation
 
 .PHONY: absllib
 absllib:
@@ -72,7 +72,7 @@ s2lib: absllib
 .PHONY: jsonlib
 jsonlib:
 	# Build nlohmann-json as a CMake project so it creates proper targets
-	$(CMAKE) -S $(JSON_PATH) -B $(JSON_PATH)/build -G 'Unix Makefiles' -DCMAKE_CXX_STANDARD=17 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+	$(CMAKE) -S $(JSON_PATH) -B $(JSON_PATH)/build -G 'Unix Makefiles' -DCMAKE_CXX_STANDARD=17 -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
 		-DCMAKE_INSTALL_PREFIX=$(JSON_PATH)/installation -DJSON_Install=ON -DJSON_BuildTests=OFF
 	$(MAKE) -C $(JSON_PATH)/build install
 
@@ -92,6 +92,8 @@ jsonschema: jsonlib
 yamlcpp:
 	# Build yaml-cpp as a CMake project so it creates proper targets
 	$(CMAKE) -S $(YAML_CPP_PATH) -B $(YAML_CPP_PATH)/build -G 'Unix Makefiles' \
+		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
+		-DYAML_CPP_BUILD_TOOLS=OFF \
 		-DCMAKE_INSTALL_PREFIX=$(YAML_CPP_PATH)/installation
 	$(MAKE) -C $(YAML_CPP_PATH)/build
 
@@ -99,13 +101,13 @@ PIXI ?= $(shell command -v pixi 2>/dev/null || echo $(HOME)/.pixi/bin/pixi)
 
 .PHONY: modwasm
 modwasm: targetdirs
-	$(PIXI) run --manifest-path $(MOD_WASM)/pixi.toml build
+	$(PIXI) run --manifest-path $(MOD_WASM)/pixi.toml build $(MOD_WASM_PRESET)
 	mkdir -p $(MOD_WASM_STAGE_LIB)
 	cp -L $(MOD_WASM_ENV_LIB)/libwasmtime.so $(MOD_WASM_STAGE_LIB)/libwasmtime.so.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libwasmtime.so.tmp $(MOD_WASM_STAGE_LIB)/libwasmtime.so
 	cp -L $(MOD_WASM_ENV_LIB)/libstdc++.so.6 $(MOD_WASM_STAGE_LIB)/libstdc++.so.6.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libstdc++.so.6.tmp $(MOD_WASM_STAGE_LIB)/libstdc++.so.6
 	ln -sfn libstdc++.so.6 $(MOD_WASM_STAGE_LIB)/libstdc++.so
 	cp -L $(MOD_WASM_ENV_LIB)/libgcc_s.so.1 $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1.tmp $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1
-	cp $(MOD_WASM_ENV_LIB)/libgcc_s.so $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp $(MOD_WASM_STAGE_LIB)/libgcc_s.so
+	cp -L $(MOD_WASM_ENV_LIB)/libgcc_s.so $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp $(MOD_WASM_STAGE_LIB)/libgcc_s.so
 
 .PHONY: targetdirs
 targetdirs:
@@ -137,12 +139,14 @@ cleanmodules:
 	if [ -e "$(JSON_PATH)/Makefile" ]; then \
 		$(MAKE) -C $(JSON_PATH) clean; \
 	fi
-	$(RM) -rf $(JSON_PATH)/build $(JSON_PATH)/installation # Clean nlohmann-json CMake build artifacts
-	if [ -e "$(JSON_SCHEMA_PATH)/build/Makefile" ]; then \
-		$(MAKE) -C $(JSON_SCHEMA_PATH)/build clean; \
+	if [ -n "$(JSON_PATH)" ]; then \
+		$(RM) -rf "$(JSON_PATH)/build" "$(JSON_PATH)/installation"; \
 	fi
-	if [ -e "$(YAML_CPP_PATH)/build/Makefile" ]; then \
-		$(MAKE) -C $(YAML_CPP_PATH)/build clean; \
+	if [ -n "$(JSON_SCHEMA_PATH)" ]; then \
+		$(RM) -rf "$(JSON_SCHEMA_PATH)/build" "$(JSON_SCHEMA_PATH)/installation"; \
+	fi
+	if [ -n "$(YAML_CPP_PATH)" ]; then \
+		$(RM) -rf "$(YAML_CPP_PATH)/build" "$(YAML_CPP_PATH)/installation"; \
 	fi
 	if [ -e "$(JEMALLOC)/Makefile" ]; then \
 		$(MAKE) -C $(JEMALLOC) clean; \
@@ -153,9 +157,15 @@ cleanmodules:
 		$(MAKE) -C $(LIBBACKTRACE) distclean; \
 	fi
 	$(MAKE) -C $(MOD_LUA) COMMON=$(COMMON) LUAMOD=$(LUAMOD) clean
-	$(RM) -rf $(MOD_WASM)/build
-	$(RM) -rf $(ABSL)/build $(ABSL)/installation # ABSL default clean leaves files in build directory
-	$(RM) -rf $(S2)/build # S2 default clean leaves files in build directory
+	if [ -n "$(MOD_WASM)" ]; then \
+		$(RM) -rf "$(MOD_WASM)/build"; \
+	fi
+	if [ -n "$(ABSL)" ]; then \
+		$(RM) -rf "$(ABSL)/build" "$(ABSL)/installation"; \
+	fi
+	if [ -n "$(S2)" ]; then \
+		$(RM) -rf "$(S2)/build"; \
+	fi
 
 .PHONY: cleandist
 cleandist:

@@ -1,0 +1,531 @@
+name: AL2023 Dual-Arch Release
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish artifacts to a GitHub Release
+        type: boolean
+        default: false
+      release_tag:
+        description: Release tag when publish_release is true (defaults to tag name on tag push)
+        type: string
+        required: false
+        default: ""
+  push:
+    tags:
+      - 'v*'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build AL2023 (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            pixi_sha256: 6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce90110906ae
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            pixi_sha256: 0957b6352d077bb3ffcce913f90b1e6cfbc6b98888a45d59ee2910e8c4811110
+
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: amazonlinux:2023
+
+    env:
+      AEROSPIKE_TELEMETRY: "FALSE"
+      PIXI_VERSION: "v0.84.2"
+
+    steps:
+      - name: Install minimal container prerequisites
+        run: |
+          set -euo pipefail
+          dnf install -y \
+            ca-certificates \
+            diffutils \
+            findutils \
+            git \
+            gzip \
+            libyaml-devel \
+            tar \
+            which \
+            xz
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout aerospike-server
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install AL2023 build dependencies
+        run: |
+          set -euo pipefail
+          bash .github/bin/install_deps.bash amzn2023
+
+      - name: Cache rattler packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattler
+          key: al2023-${{ matrix.arch }}-rattler-${{ hashFiles('modules/mod-wasm/pixi.lock', 'modules/mod-wasm/packages/**') }}
+          restore-keys: |
+            al2023-${{ matrix.arch }}-rattler-
+
+      - name: Install pixi and mod-wasm toolchain
+        env:
+          PIXI_ARCH: ${{ matrix.arch }}
+          PIXI_SHA256: ${{ matrix.pixi_sha256 }}
+        run: |
+          set -euo pipefail
+          pixi_tar="pixi-${PIXI_ARCH}-unknown-linux-musl.tar.gz"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          curl -fsSL \
+            "https://github.com/prefix-dev/pixi/releases/download/${PIXI_VERSION}/${pixi_tar}" \
+            -o "${tmp_dir}/${pixi_tar}"
+          echo "${PIXI_SHA256}  ${tmp_dir}/${pixi_tar}" | sha256sum -c -
+
+          mkdir -p "$HOME/.pixi/bin"
+          tar -xzf "${tmp_dir}/${pixi_tar}" -C "$HOME/.pixi/bin" pixi
+          chmod 755 "$HOME/.pixi/bin/pixi"
+          export PATH="$HOME/.pixi/bin:$PATH"
+          echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
+          pixi --version
+          pixi install --locked --manifest-path modules/mod-wasm/pixi.toml
+
+      - name: Verify pixi mod-wasm runtime files
+        run: |
+          set -euo pipefail
+          env_root="modules/mod-wasm/.pixi/envs/default"
+          for rel in \
+            lib/libwasmtime.so \
+            lib/libstdc++.so.6 \
+            lib/libgcc_s.so.1 \
+            lib/libgcc_s.so \
+            share/licenses/libstdc++/RUNTIME.LIBRARY.EXCEPTION; do
+            test -e "${env_root}/${rel}" || {
+              echo "ERROR: missing expected pixi file: ${env_root}/${rel}" >&2
+              exit 1
+            }
+          done
+
+      - name: Build Community Edition (Release)
+        run: |
+          set -euo pipefail
+          export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          make -j"$(nproc)" MOD_WASM_PRESET=server-release CMAKE_BUILD_TYPE=Release
+
+      - name: Package RPM and binary tarball
+        run: |
+          set -euo pipefail
+          make rpm MOD_WASM_PRESET=server-release CMAKE_BUILD_TYPE=Release
+
+          arch="$(uname -m)"
+          ver="$(bash build/version -v | sed 's/-/_/g')"
+          rel="$(bash build/version -r)"
+          os_id="$(bash build/os_version)"
+
+          rm -rf dist
+          mkdir -p dist
+
+          rpm_path="$(find pkg/packages -maxdepth 1 -type f -name "aerospike-server-community-*.${arch}.rpm" | head -n 1)"
+          test -n "$rpm_path" || {
+            echo "ERROR: expected RPM not found in pkg/packages" >&2
+            ls -la pkg/packages
+            exit 1
+          }
+          cp "$rpm_path" dist/
+
+          # Verify RPM dependency filtering immediately after rpmbuild.
+          echo "=== RPM Provides ==="
+          rpm -qp --provides "$rpm_path"
+          if rpm -qp --provides "$rpm_path" | grep -Eq '^(libwasmtime\.so|libstdc\+\+\.so\.6|libgcc_s\.so\.1)'; then
+            echo "ERROR: private mod-wasm libraries leaked into RPM Provides" >&2
+            exit 1
+          fi
+
+          echo "=== RPM Requires ==="
+          rpm -qp --requires "$rpm_path"
+          if rpm -qp --requires "$rpm_path" | grep -Eq '^(libwasmtime\.so|libstdc\+\+\.so\.6|libgcc_s\.so\.1)'; then
+            echo "ERROR: private mod-wasm libraries leaked into RPM Requires" >&2
+            exit 1
+          fi
+          for req in 'libcrypto\.so\.3' 'libcurl\.so\.4' 'libz\.so\.1' 'libc\.so\.6'; do
+            if ! rpm -qp --requires "$rpm_path" | grep -Eq "^${req}"; then
+              echo "ERROR: expected system dependency missing from RPM Requires: ${req}" >&2
+              exit 1
+            fi
+          done
+
+          # Build standalone binary tarball mirroring installed layout.
+          stage_name="aerospike-server-community-${ver}-${rel}.${os_id}.${arch}"
+          stage_dir="$(mktemp -d)"
+          trap 'rm -rf "$stage_dir"' EXIT
+          root="${stage_dir}/${stage_name}"
+
+          install -d \
+            "${root}/etc/aerospike/sample" \
+            "${root}/usr/bin" \
+            "${root}/usr/lib/aerospike/mod-wasm" \
+            "${root}/opt/aerospike/data" \
+            "${root}/opt/aerospike/smd" \
+            "${root}/opt/aerospike/output" \
+            "${root}/opt/aerospike/usr/udf/lua" \
+            "${root}/opt/aerospike/doc" \
+            "${root}/opt/aerospike/schema"
+
+          install -pm 755 "target/Linux-${arch}/bin/asd" "${root}/usr/bin/asd"
+          install -pm 755 "target/Linux-${arch}/lib/aerospike/mod-wasm/libwasmtime.so" "${root}/usr/lib/aerospike/mod-wasm/libwasmtime.so"
+          install -pm 755 "target/Linux-${arch}/lib/aerospike/mod-wasm/libstdc++.so.6" "${root}/usr/lib/aerospike/mod-wasm/libstdc++.so.6"
+          install -pm 755 "target/Linux-${arch}/lib/aerospike/mod-wasm/libgcc_s.so.1" "${root}/usr/lib/aerospike/mod-wasm/libgcc_s.so.1"
+          install -pm 755 as/etc/irqbalance-ban.sh "${root}/etc/aerospike/irqbalance-ban.sh"
+          install -pm 644 as/etc/aerospike.conf "${root}/etc/aerospike/aerospike.conf"
+          install -pm 644 as/etc/README.sample.conf.md "${root}/etc/aerospike/sample/README.md"
+          install -pm 644 as/etc/aerospike_ssd.conf "${root}/etc/aerospike/sample/aerospike_ssd.conf"
+          install -pm 644 modules/mod-wasm/.pixi/envs/default/share/licenses/libstdc++/RUNTIME.LIBRARY.EXCEPTION "${root}/opt/aerospike/doc/GCC-RUNTIME-LIBRARY-EXCEPTION"
+          install -pm 644 LICENSE "${root}/opt/aerospike/doc/LICENSE"
+          install -pm 644 LICENSE-AGPL "${root}/opt/aerospike/doc/LICENSE-AGPL"
+          install -pm 644 LICENSE-APACHE "${root}/opt/aerospike/doc/LICENSE-APACHE"
+          install -pm 644 as/opt/schema/aerospike_config_schema.json "${root}/opt/aerospike/schema/aerospike_config_schema.json"
+
+          tar -C "$stage_dir" -czf "dist/${stage_name}.tar.gz" "$stage_name"
+
+          (
+            cd dist
+            sha256sum aerospike-server-community-*.rpm aerospike-server-community-*.tar.gz > "SHA256SUMS-${arch}.txt"
+            cat "SHA256SUMS-${arch}.txt"
+          )
+
+      - name: Upload AL2023 release artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: al2023-release-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  verify:
+    name: Clean-Container Verify AL2023 (${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: amazonlinux:2023
+
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: al2023-release-${{ matrix.arch }}
+          path: dist
+
+      - name: Verify checksums and standalone tarball on bare AL2023
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c "SHA256SUMS-${{ matrix.arch }}.txt"
+
+          # Verify standalone tarball before RPM installation so /usr/lib/aerospike/mod-wasm is absent.
+          dnf install -y tar gzip
+          tar_dir="$(mktemp -d)"
+          trap 'rm -rf "$tar_dir"' EXIT
+          tar -xzf aerospike-server-community-*.tar.gz -C "$tar_dir"
+          roots=("${tar_dir}"/aerospike-server-community-*)
+          root="${roots[0]}"
+          test -d "$root" || {
+            echo "ERROR: extracted tarball root directory not found" >&2
+            exit 1
+          }
+
+          for p in \
+            usr/bin/asd \
+            usr/lib/aerospike/mod-wasm/libwasmtime.so \
+            usr/lib/aerospike/mod-wasm/libstdc++.so.6 \
+            usr/lib/aerospike/mod-wasm/libgcc_s.so.1 \
+            etc/aerospike/aerospike.conf \
+            opt/aerospike/smd \
+            opt/aerospike/usr/udf/lua \
+            opt/aerospike/schema/aerospike_config_schema.json; do
+            test -e "${root}/${p}" || {
+              echo "ERROR: missing expected path in tarball: ${p}" >&2
+              exit 1
+            }
+          done
+
+          tar_ldd="$(ldd "${root}/usr/bin/asd")"
+          echo "$tar_ldd"
+          if echo "$tar_ldd" | grep -q 'not found'; then
+            echo "ERROR: unresolved shared libraries in extracted tarball binary" >&2
+            exit 1
+          fi
+          for lib in libwasmtime.so libstdc++.so.6 libgcc_s.so.1; do
+            resolved="$(awk -v lib="$lib" '$1 == lib && $2 == "=>" { print $3 }' <<<"$tar_ldd")"
+            canon="$(readlink -m "${resolved:-}")"
+            if [[ "$canon" != "${root}/usr/lib/aerospike/mod-wasm/${lib}" ]]; then
+              echo "ERROR: tarball ${lib} resolved to ${canon}, expected ${root}/usr/lib/aerospike/mod-wasm/${lib}" >&2
+              exit 1
+            fi
+          done
+          "${root}/usr/bin/asd" --version
+
+      - name: Install RPM on bare AL2023
+        run: |
+          set -euo pipefail
+          cd dist
+          dnf install -y ./aerospike-server-community-*.rpm
+
+      - name: Verify dynamic linking and RPATH resolution
+        run: |
+          set -euo pipefail
+          ldd_out="$(ldd /usr/bin/asd)"
+          echo "$ldd_out"
+
+          if echo "$ldd_out" | grep -q 'not found'; then
+            echo "ERROR: unresolved shared libraries in /usr/bin/asd" >&2
+            exit 1
+          fi
+
+          for lib in libwasmtime.so libstdc++.so.6 libgcc_s.so.1; do
+            resolved="$(awk -v lib="$lib" '$1 == lib && $2 == "=>" { print $3 }' <<<"$ldd_out")"
+            test -n "$resolved" || {
+              echo "ERROR: ${lib} not found in ldd output" >&2
+              exit 1
+            }
+            canon="$(readlink -m "$resolved")"
+            if [[ "$canon" != "/usr/lib/aerospike/mod-wasm/${lib}" ]]; then
+              echo "ERROR: ${lib} resolved to ${canon}, expected /usr/lib/aerospike/mod-wasm/${lib}" >&2
+              exit 1
+            fi
+          done
+
+          for lib in libcrypto.so.3 libcurl.so.4 libz.so.1 libc.so.6; do
+            resolved="$(awk -v lib="$lib" '$1 == lib && $2 == "=>" { print $3 }' <<<"$ldd_out")"
+            if [[ "$resolved" != "/lib64/${lib}" ]]; then
+              echo "ERROR: ${lib} resolved to ${resolved:-<missing>}, expected /lib64/${lib}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run asd startup smoke test
+        run: |
+          set -euo pipefail
+          /usr/bin/asd --version
+
+          cat >/tmp/smoke.conf <<'EOF'
+          service {
+            proto-fd-max 1024
+            cluster-name al2023-smoke
+          }
+          logging {
+            console {
+              context any info
+            }
+          }
+          network {
+            service {
+              address 127.0.0.1
+              port 3000
+            }
+            heartbeat {
+              mode mesh
+              address 127.0.0.1
+              port 3002
+              interval 150
+              timeout 10
+            }
+            fabric {
+              address 127.0.0.1
+              port 3001
+            }
+          }
+          namespace test {
+            replication-factor 1
+            storage-engine memory {
+              data-size 512M
+            }
+          }
+          EOF
+
+          log_file="/tmp/asd-smoke.log"
+          /usr/bin/asd --foreground --config-file /tmp/smoke.conf >"$log_file" 2>&1 &
+          asd_pid=$!
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if grep -q "service ready: soon there will be cake!" "$log_file"; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$asd_pid" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          alive_after_ready=0
+          if [[ "$ready" -eq 1 ]]; then
+            sleep 1
+            if kill -0 "$asd_pid" 2>/dev/null; then
+              alive_after_ready=1
+            fi
+          fi
+
+          kill -TERM "$asd_pid" 2>/dev/null || true
+          exited=0
+          for _ in $(seq 1 15); do
+            if ! kill -0 "$asd_pid" 2>/dev/null; then
+              exited=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [[ "$exited" -ne 1 ]]; then
+            kill -KILL "$asd_pid" 2>/dev/null || true
+            wait "$asd_pid" 2>/dev/null || true
+            cat "$log_file"
+            echo "ERROR: asd did not shut down within 15s after SIGTERM" >&2
+            exit 1
+          fi
+
+          set +e
+          wait "$asd_pid"
+          asd_rc=$?
+          set -e
+
+          cat "$log_file"
+
+          if [[ "$ready" -ne 1 || "$alive_after_ready" -ne 1 ]]; then
+            echo "ERROR: asd did not reach and remain in ready state (ready=${ready}, alive=${alive_after_ready})" >&2
+            exit 1
+          fi
+          if [[ "$asd_rc" -ne 0 ]]; then
+            echo "ERROR: asd exited with non-zero status ${asd_rc} on SIGTERM" >&2
+            exit 1
+          fi
+          if ! grep -q "finished clean shutdown - exiting" "$log_file"; then
+            echo "ERROR: asd did not complete clean shutdown" >&2
+            exit 1
+          fi
+          if ! grep -q "initialized mod_wasm runtime" "$log_file"; then
+            echo "ERROR: mod_wasm runtime did not initialize" >&2
+            exit 1
+          fi
+
+  release:
+    name: Publish GitHub Release
+    needs: verify
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    concurrency:
+      group: release-al2023-${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download x86_64 and aarch64 artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: al2023-release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          BUILD_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+          else
+            tag="$INPUT_TAG"
+          fi
+          if [[ -z "$tag" ]]; then
+            echo "ERROR: release_tag input is required when publishing via workflow_dispatch" >&2
+            exit 1
+          fi
+
+          # Fail closed when verifying tag ownership: an existing tag must resolve to BUILD_SHA;
+          # a confirmed 404 (missing tag) is allowed only for manual workflow_dispatch runs.
+          encoded_tag="$(jq -rn --arg t "$tag" '$t | @uri')"
+          api_resp="$(mktemp)"
+          trap 'rm -f "$api_resp"' EXIT
+          http_code="$(curl -sS -o "$api_resp" -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GH_REPO}/git/ref/tags/${encoded_tag}")"
+
+          if [[ "$http_code" == "200" ]]; then
+            obj_type="$(jq -r '.object.type' "$api_resp")"
+            obj_sha="$(jq -r '.object.sha' "$api_resp")"
+            while [[ "$obj_type" == "tag" ]]; do
+              tag_code="$(curl -sS -o "$api_resp" -w '%{http_code}' \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${GH_REPO}/git/tags/${obj_sha}")"
+              if [[ "$tag_code" != "200" ]]; then
+                echo "ERROR: failed to dereference annotated tag ${tag} (HTTP ${tag_code})" >&2
+                exit 1
+              fi
+              obj_type="$(jq -r '.object.type' "$api_resp")"
+              obj_sha="$(jq -r '.object.sha' "$api_resp")"
+            done
+            if [[ "$obj_sha" != "$BUILD_SHA" ]]; then
+              echo "ERROR: tag ${tag} points to ${obj_sha}, but this workflow built ${BUILD_SHA}" >&2
+              exit 1
+            fi
+          elif [[ "$http_code" == "404" ]]; then
+            if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+              echo "ERROR: pushed tag ${tag} could not be resolved on ${GH_REPO} (HTTP 404)" >&2
+              exit 1
+            fi
+          else
+            echo "ERROR: tag lookup for ${tag} failed with HTTP ${http_code}" >&2
+            cat "$api_resp" >&2
+            exit 1
+          fi
+
+          cd release-assets
+          cat SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt > SHA256SUMS
+          rm -f SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber \
+              aerospike-server-community-*.rpm \
+              aerospike-server-community-*.tar.gz \
+              SHA256SUMS
+          else
+            gh release create "$tag" \
+              --target "$BUILD_SHA" \
+              --title "Aerospike Server ${tag} (AL2023)" \
+              --generate-notes \
+              aerospike-server-community-*.rpm \
+              aerospike-server-community-*.tar.gz \
+              SHA256SUMS
+          fi
