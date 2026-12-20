@@ -517,13 +517,14 @@ tree_needs_ordering(const tree t)
 		case COMPONENT_REF:
 		case BIT_FIELD_REF:
 		case ARRAY_REF:
+		case REALPART_EXPR:
+		case IMAGPART_EXPR:
 		case VIEW_CONVERT_EXPR:
 			// recurse - check operands for pointer dereferences and globals
+			// (GCC also synthesizes REALPART_EXPR/IMAGPART_EXPR for overflow builtins)
 			break;
 
 		case ARRAY_RANGE_REF:
-		case REALPART_EXPR:
-		case IMAGPART_EXPR:
 		case INDIRECT_REF:
 		case TARGET_MEM_REF:
 			std::cerr << "unsupported tree code " << code << std::endl;

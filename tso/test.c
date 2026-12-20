@@ -812,6 +812,28 @@ fake(int* p)
 
 # 814 "test.c" 2
 
+// --- complex / overflow ------------------------------------------------------
+
+double _Complex g_cplx;
+
+int
+ovf_1(unsigned long a, unsigned long b, unsigned long* out)
+{
+	return __builtin_mul_overflow(a, b, out); // REALPART_EXPR / IMAGPART_EXPR
+}
+
+double
+cplx_1(double _Complex* p)
+{
+	return __real__ *p + __imag__ *p;
+}
+
+double
+cplx_2(void)
+{
+	return __real__ g_cplx + __imag__ g_cplx;
+}
+
 // --- main --------------------------------------------------------------------
 
 int g_n_barriers = 0;
