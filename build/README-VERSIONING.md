@@ -3,9 +3,12 @@
 ## Semver release tags (current)
 
 - **`build/version`** is the single source of truth for all version and
-  build-number output. It **always** anchors on the bare `x.y.z.w` tag via
-  `--match '[0-9]*.[0-9]*.[0-9]*.[0-9]*'` (never the `v…` ship tag); if no bare
-  tag is reachable it falls back to the short SHA, never `v…`. Three modes:
+  build-number output. It prefers the bare `x.y.z.w` tag via
+  `--match '[0-9]*.[0-9]*.[0-9]*.[0-9]*'`; if no bare tag is reachable (for
+  example on a fork tagged only with `v8.1.2.5-wasm.1`), it falls back to
+  `--match 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*'` and strips the leading `v` (and any
+  prerelease/custom suffix like `-wasm.1` on `master`/`hotfix/*`) before
+  degrading to the short commit SHA. Three modes:
 
   | Invocation | master / hotfix/* | dev branches |
   |---|---|---|
@@ -53,9 +56,15 @@ flags to get exactly the string they need:
    tag exists on the path: `git describe … --match '[0-9]*.[0-9]*.[0-9]*.[0-9]*'`
    only matches bare tags, so the pretag on `HEAD` is chosen.
 
-If only a **`v…`** release tag exists (e.g. `release-only`, or before the bare
-pretag is pushed), the script's second `describe` (`--match 'v[0-9]*…'`) anchors
-on that tag until the bare next-release tag appears.
+If only a **`v…`** release tag exists (e.g. `release-only`, or on a fork
+tagged only with `v8.1.2.5-wasm.1`), the script's second `describe`
+(`--match 'v[0-9]*…'`) anchors on that tag until a bare next-release tag
+appears. In that `v`-only fallback, `build/version -r` sums the maximum
+first-parent commit distance across reachable non-`*-start` `vX.Y.Z.W` /
+`vX.Y.Z.W-*` tags with the count of those tags (minus `1` when only the plain
+`vX.Y.Z.W` tag exists so a standalone plain release stays at `0`). Every new
+commit or additional tag in the series therefore produces a strictly increasing
+RPM/DEB release number.
 
 ## Migration from `x.y.z.w-start` tags
 
@@ -65,10 +74,10 @@ version resolution:
 
 - After you cut a **numeric release tag** on a line, ensure `bash build/version -v`
   on `master` / `hotfix/*` returns the expected `x.y.z.w`.
-- Feature branches resolve via `--match '[0-9]*.[0-9]*.[0-9]*.[0-9]*'` (and
-  `--long`), keeping the `-<n>-g<sha>` suffix; there is no unrestricted-describe
-  fallback (which could pick the `v…` ship tag), so a missing bare tag degrades
-  to the short SHA.
+- Feature branches prefer bare `--match '[0-9]*.[0-9]*.[0-9]*.[0-9]*'` (excluding
+  `*-start`), falling back to `--match 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*'` with the
+  leading `v` stripped, and keeping the `-<n>-g<sha>` suffix; only when neither
+  tag family is reachable does it degrade to the short SHA.
 - If a repo still has only `-start` tags and no semver release tag yet,
   `build/version -r` may return `1` until the first matching release tag
   exists — plan the first tag accordingly.

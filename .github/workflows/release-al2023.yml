@@ -17,7 +17,7 @@ on:
         default: ""
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*'
 
 defaults:
   run:
@@ -26,6 +26,8 @@ defaults:
 jobs:
   build:
     name: Build AL2023 (${{ matrix.arch }})
+    outputs:
+      build_version: ${{ steps.version_check.outputs.build_version }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +69,64 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           fetch-tags: true
+
+      - name: Verify build version
+        id: version_check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          bash build/version_test.sh
+          ver="$(bash build/version -v)"
+          rel="$(bash build/version -r)"
+          echo "Resolved build/version -v='${ver}', -r='${rel}'"
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(-.*)?$ ]]; then
+            echo "ERROR: build/version -v returned non-semver '${ver}' (likely commit SHA fallback)." >&2
+            echo "Ensure a numeric semver tag (e.g. v8.1.2.5-wasm.1) is reachable from HEAD." >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "push" || "$PUBLISH_RELEASE" == "true" ]]; then
+            if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "ERROR: release builds require pure numeric build/version -v (X.Y.Z.W), got '${ver}'." >&2
+              exit 1
+            fi
+            release_tag="$INPUT_RELEASE_TAG"
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              release_tag="$REF_NAME"
+            fi
+            if [[ -z "$release_tag" ]]; then
+              echo "ERROR: release_tag must be non-empty when publish_release=true." >&2
+              exit 1
+            fi
+            if [[ "$release_tag" == *-start ]]; then
+              echo "ERROR: release_tag '${release_tag}' is a *-start marker tag and cannot be published as a release." >&2
+              exit 1
+            fi
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              tag_commit="$(git rev-parse --verify -q "refs/tags/${release_tag}^{commit}" || true)"
+              head_commit="$(git rev-parse HEAD)"
+              if [[ -z "$tag_commit" || "$tag_commit" != "$head_commit" ]]; then
+                echo "ERROR: release_tag '${release_tag}' must already exist and point to HEAD (${head_commit}) before manual release publishing." >&2
+                echo "Create and push the tag first so version and build number are reproducible." >&2
+                exit 1
+              fi
+            fi
+            expected_from_tag="${release_tag#v}"
+            expected_from_tag="${expected_from_tag%%-*}"
+            if [[ ! "$expected_from_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "ERROR: release tag '${release_tag}' must start with vX.Y.Z.W (or X.Y.Z.W)." >&2
+              exit 1
+            fi
+            if [[ "$ver" != "$expected_from_tag" ]]; then
+              echo "ERROR: build/version -v '${ver}' does not match release tag '${release_tag}' (expected '${expected_from_tag}')." >&2
+              echo "Update or add the matching base tag before publishing this release." >&2
+              exit 1
+            fi
+          fi
+          echo "build_version=${ver}" >> "$GITHUB_OUTPUT"
 
       - name: Install AL2023 build dependencies
         run: |
@@ -238,6 +298,8 @@ jobs:
           path: dist
 
       - name: Verify checksums and standalone tarball on bare AL2023
+        env:
+          EXPECTED_VER: ${{ needs.build.outputs.build_version }}
         run: |
           set -euo pipefail
           cd dist
@@ -284,7 +346,12 @@ jobs:
               exit 1
             fi
           done
-          "${root}/usr/bin/asd" --version
+          tar_ver="$("${root}/usr/bin/asd" --version)"
+          echo "$tar_ver"
+          if [[ -z "$EXPECTED_VER" || "$tar_ver" != *"build ${EXPECTED_VER}" ]]; then
+            echo "ERROR: tarball asd --version '${tar_ver}' does not match expected build '${EXPECTED_VER}'" >&2
+            exit 1
+          fi
 
       - name: Install RPM on bare AL2023
         run: |
@@ -325,9 +392,16 @@ jobs:
           done
 
       - name: Run asd startup smoke test
+        env:
+          EXPECTED_VER: ${{ needs.build.outputs.build_version }}
         run: |
           set -euo pipefail
-          /usr/bin/asd --version
+          rpm_ver="$(/usr/bin/asd --version)"
+          echo "$rpm_ver"
+          if [[ -z "$EXPECTED_VER" || "$rpm_ver" != *"build ${EXPECTED_VER}" ]]; then
+            echo "ERROR: installed asd --version '${rpm_ver}' does not match expected build '${EXPECTED_VER}'" >&2
+            exit 1
+          fi
 
           cat >/tmp/smoke.conf <<'EOF'
           service {
@@ -469,8 +543,8 @@ jobs:
             exit 1
           fi
 
-          # Fail closed when verifying tag ownership: an existing tag must resolve to BUILD_SHA;
-          # a confirmed 404 (missing tag) is allowed only for manual workflow_dispatch runs.
+          # Fail closed when verifying tag ownership: the tag must already exist and
+          # resolve to BUILD_SHA for both tag pushes and manual workflow_dispatch runs.
           encoded_tag="$(jq -rn --arg t "$tag" '$t | @uri')"
           api_resp="$(mktemp)"
           trap 'rm -f "$api_resp"' EXIT
@@ -500,32 +574,71 @@ jobs:
               echo "ERROR: tag ${tag} points to ${obj_sha}, but this workflow built ${BUILD_SHA}" >&2
               exit 1
             fi
-          elif [[ "$http_code" == "404" ]]; then
-            if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
-              echo "ERROR: pushed tag ${tag} could not be resolved on ${GH_REPO} (HTTP 404)" >&2
-              exit 1
-            fi
           else
-            echo "ERROR: tag lookup for ${tag} failed with HTTP ${http_code}" >&2
+            echo "ERROR: tag ${tag} could not be resolved on ${GH_REPO} (HTTP ${http_code})" >&2
             cat "$api_resp" >&2
             exit 1
           fi
 
           cd release-assets
+          shopt -s nullglob
+          rpms=(aerospike-server-community-*.rpm)
+          tarballs=(aerospike-server-community-*.tar.gz)
+          # Require exactly one RPM and one tarball per architecture (4 artifacts total)
+          # sharing the exact same version-release coordinate.
+          for arch in x86_64 aarch64; do
+            arch_rpms=(aerospike-server-community-*.amzn*."${arch}".rpm)
+            arch_tars=(aerospike-server-community-*.amzn*."${arch}".tar.gz)
+            if [[ "${#arch_rpms[@]}" -ne 1 || "${#arch_tars[@]}" -ne 1 ]]; then
+              echo "ERROR: expected exactly 1 RPM and 1 tarball for ${arch}, got rpms=(${arch_rpms[*]}) tars=(${arch_tars[*]})" >&2
+              exit 1
+            fi
+          done
+          if [[ "${#rpms[@]}" -ne 2 || "${#tarballs[@]}" -ne 2 ]]; then
+            echo "ERROR: unexpected extra release artifacts: rpms=(${rpms[*]}) tars=(${tarballs[*]})" >&2
+            exit 1
+          fi
+          ver_rels_raw="$(
+            printf '%s\n' "${rpms[@]}" "${tarballs[@]}" \
+              | sed -E 's/^aerospike-server-community-(.+)\.amzn[0-9]+\.(x86_64|aarch64)\.(rpm|tar\.gz)$/\1/' \
+              | sort -u
+          )"
+          mapfile -t ver_rels <<<"$ver_rels_raw"
+          if [[ "${#ver_rels[@]}" -ne 1 || -z "${ver_rels[0]}" ]]; then
+            echo "ERROR: architecture artifacts disagree on version-release: ${ver_rels[*]}" >&2
+            exit 1
+          fi
+
           cat SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt > SHA256SUMS
           rm -f SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt
 
+          upload_assets=("${rpms[@]}" "${tarballs[@]}" SHA256SUMS)
+
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" --clobber \
-              aerospike-server-community-*.rpm \
-              aerospike-server-community-*.tar.gz \
-              SHA256SUMS
+            gh release upload "$tag" --clobber "${upload_assets[@]}"
+            # Prune stale RPM/tarball assets from prior builds of this tag so SHA256SUMS
+            # matches the exact set of published release assets.
+            existing_assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+            while IFS= read -r existing; do
+              [[ -n "$existing" ]] || continue
+              if [[ "$existing" != aerospike-server-community-*.rpm && "$existing" != aerospike-server-community-*.tar.gz ]]; then
+                continue
+              fi
+              keep=false
+              for current in "${upload_assets[@]}"; do
+                if [[ "$existing" == "$current" ]]; then
+                  keep=true
+                  break
+                fi
+              done
+              if [[ "$keep" == false ]]; then
+                gh release delete-asset "$tag" "$existing" --yes
+              fi
+            done <<<"$existing_assets"
           else
             gh release create "$tag" \
-              --target "$BUILD_SHA" \
+              --verify-tag \
               --title "Aerospike Server ${tag} (AL2023)" \
               --generate-notes \
-              aerospike-server-community-*.rpm \
-              aerospike-server-community-*.tar.gz \
-              SHA256SUMS
+              "${upload_assets[@]}"
           fi

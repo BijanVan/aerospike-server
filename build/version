@@ -9,17 +9,18 @@
 #   build/version -r           -> master/hotfix: build number n; dev branches: 1
 #
 # Resolution rules (called by build/gen_version and both deploy workflows):
-# - Always anchors on the bare (dev-began) x.y.z.w tag via
-#   --match '[0-9]*.[0-9]*.[0-9]*.[0-9]*'; never falls back to an unrestricted
-#   describe, which can select the vx.y.z.w *ship* tag and emit a leading-v
-#   string the Debian Version: field rejects ("does not start with digit").
-# - master/hotfix: strip the describe --long suffix to w.x.y.z; default appends -n.
+# - Prefers the bare (dev-began) x.y.z.w tag via --match '[0-9]*.[0-9]*.[0-9]*.[0-9]*';
+#   if no bare tag is reachable (e.g. a fork tagged only with v8.1.2.5-wasm.1), falls
+#   back to --match 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*' and strips the leading 'v' so
+#   Debian/RPM Version: fields and Aerospike C clients always receive a numeric build id.
+# - master/hotfix: strip the describe --long suffix (and any tag suffix like -wasm.1)
+#   to w.x.y.z; default appends -n.
 # - Dev branches: keep the full describe output (-<n>-g<sha>); build number is 1.
 #   preview/** is deliberately treated as a dev branch here: although it is routed
 #   through the release-grade publish gates in build-sign-deploy.yaml, its JFrog/bundle
 #   coordinate intentionally keeps the -<n>-g<sha> descriptor to distinguish preview
 #   builds from master/hotfix releases.
-# - Falls back to the short SHA when no bare tag is reachable (never v…).
+# - Falls back to the short SHA only when neither a bare nor v-prefixed numeric tag is reachable.
 #
 # build_number counts first-parent commits after the bare x.y.z.w next-release
 # marker tag when one exists on the branch (the tag on the empty commit after a
@@ -44,8 +45,47 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------
-# Build-number calculation
+# Tag matching and build-number calculation
 # ---------------------------------------------------------------------------
+_match_version_tag() {
+    local pattern="$1"
+    local regex="$2"
+    local raw tag
+    raw="$(git describe --first-parent --tags --abbrev=9 --long \
+        --exclude '*-start' --match "$pattern" 2>/dev/null || true)"
+    if [[ -z "$raw" ]]; then
+        return
+    fi
+    tag="$(sed 's/-[0-9]*-g[0-9a-f]*$//' <<<"$raw")"
+    if [[ "$tag" =~ $regex ]]; then
+        echo "$raw"
+        return
+    fi
+    local -a excludes=(--exclude '*-start')
+    local candidate
+    while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        if [[ ! "$candidate" =~ $regex ]]; then
+            excludes+=(--exclude "$candidate")
+        fi
+    done < <(git tag --list "$pattern")
+    raw="$(git describe --first-parent --tags --abbrev=9 --long \
+        "${excludes[@]}" --match "$pattern" 2>/dev/null || true)"
+    if [[ -n "$raw" ]]; then
+        echo "$raw"
+    fi
+}
+
+_describe_version_tag() {
+    local raw
+    raw="$(_match_version_tag '[0-9]*.[0-9]*.[0-9]*.[0-9]*' '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(-|$)')"
+    if [[ -z "$raw" ]]; then
+        raw="$(_match_version_tag 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*' '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(-|$)')"
+        raw="${raw#v}"
+    fi
+    echo "$raw"
+}
+
 _build_number() {
     local bn_branch="$1"
 
@@ -54,18 +94,56 @@ _build_number() {
         return
     fi
 
-    local base_tag
-    base_tag=$(git describe --first-parent --tags --abbrev=0 \
-        --match '[0-9]*.[0-9]*.[0-9]*.[0-9]*' 2>/dev/null) || true
-    if [[ -z "$base_tag" ]]; then
-        base_tag=$(git describe --first-parent --tags --abbrev=0 \
-            --match 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*' 2>/dev/null) || true
+    local raw base_tag is_v_fallback=false
+    raw="$(_match_version_tag '[0-9]*.[0-9]*.[0-9]*.[0-9]*' '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(-|$)')"
+    if [[ -z "$raw" ]]; then
+        raw="$(_match_version_tag 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*' '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(-|$)')"
+        if [[ -n "$raw" ]]; then
+            is_v_fallback=true
+        fi
     fi
 
-    if [[ -n "$base_tag" ]]; then
-        git rev-list --first-parent --count "${base_tag}..HEAD"
-    else
+    if [[ -z "$raw" ]]; then
         echo "1"
+        return
+    fi
+
+    base_tag="$(sed 's/-[0-9]*-g[0-9a-f]*$//' <<<"$raw")"
+
+    if [[ "$is_v_fallback" == false ]]; then
+        git rev-list --first-parent --count "${base_tag}..HEAD"
+        return
+    fi
+
+    # v-only fallback: compute a strictly monotonic integer release number across
+    # all reachable non-*-start tags of the same vX.Y.Z.W series:
+    # - max_commits: max first-parent commit distance from any series tag to HEAD
+    # - tag_count: count of reachable series tags
+    # - has_any_suffix: true if any reachable series tag has a -suffix
+    # Every new commit (+1 max_commits) or new tag in the series (+1 tag_count)
+    # strictly increases the result; a standalone plain vX.Y.Z.W tag returns 0.
+    local ver_prefix max_commits=0 tag_count=0 has_any_suffix=false t c
+    ver_prefix="${base_tag%%-*}"
+
+    while IFS= read -r t; do
+        [[ -n "$t" ]] || continue
+        [[ "$t" == *-start ]] && continue
+        tag_count=$((tag_count + 1))
+        if [[ "$t" != "$ver_prefix" ]]; then
+            has_any_suffix=true
+        fi
+        c="$(git rev-list --first-parent --count "${t}..HEAD" 2>/dev/null || echo 0)"
+        if ((c > max_commits)); then
+            max_commits="$c"
+        fi
+    done < <(git tag --merged HEAD --list "${ver_prefix}" "${ver_prefix}-*")
+
+    if [[ "$has_any_suffix" == true ]]; then
+        echo $((max_commits + tag_count))
+    elif ((tag_count > 0)); then
+        echo $((max_commits + tag_count - 1))
+    else
+        echo "$max_commits"
     fi
 }
 
@@ -110,8 +188,12 @@ fi
 branch="$(git branch --show-current)"
 
 if [[ -z "$branch" ]]; then
-    branch="$(git branch -r --contains HEAD | grep -v HEAD | head -1 |
-        sed -e 's/origin\///' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    remote_branches="$(git branch -r --contains HEAD | grep -v HEAD |
+        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^[^/]*\///' || true)"
+    branch="$(grep -E '^(master$|hotfix/)' <<<"$remote_branches" | head -1 || true)"
+    if [[ -z "$branch" ]]; then
+        branch="$(head -1 <<<"$remote_branches")"
+    fi
 fi
 
 # Test hook (build/version_test.sh only): force the branch classification so the
@@ -131,11 +213,9 @@ if [[ "$mode" == "build_only" ]]; then # -r
     exit 0
 fi
 
-# Anchor on the bare x.y.z.w tag only (never the vx.y.z.w ship tag).
 if [[ "$is_release_line" == true ]]; then
-    rev="$(git describe --first-parent --tags --always --abbrev=9 --long \
-        --match '[0-9]*.[0-9]*.[0-9]*.[0-9]*' 2>/dev/null |
-        sed 's/-[0-9]*-g[0-9a-f]*$//')"
+    rev="$(_describe_version_tag | sed 's/-[0-9]*-g[0-9a-f]*$//')"
+    rev="${rev%%-*}"
     if [[ -z "$rev" ]]; then
         rev="$(git rev-parse --short=9 HEAD)"
     fi
@@ -144,8 +224,7 @@ if [[ "$is_release_line" == true ]]; then
     full) echo "${rev}-$(_build_number "$branch")" ;;
     esac
 else
-    rev="$(git describe --first-parent --tags --always --abbrev=9 --long \
-        --match '[0-9]*.[0-9]*.[0-9]*.[0-9]*' 2>/dev/null)"
+    rev="$(_describe_version_tag)"
     if [[ -z "$rev" ]]; then
         rev="$(git rev-parse --short=9 HEAD)"
     fi
