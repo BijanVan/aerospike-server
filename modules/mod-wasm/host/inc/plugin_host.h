@@ -121,6 +121,8 @@ struct HostLogRecord {
 
 // Custom wall-clock provider returning milliseconds since Unix epoch for `SessionState::NowMs()`.
 using ClockFn = std::function<std::int64_t()>;
+// Custom 64-bit entropy provider for `SessionState::RandomU64()`.
+using RandomU64Fn = std::function<std::expected<std::uint64_t, HostError>()>;
 // Test/instrumentation hook overriding `host.state_get` when returning a value (raw probed result or negative `HostError`).
 // `call_index` is 1-based per invocation; `key` and `dst` are borrowed only for the callback duration.
 using StateGetHook = std::function<std::optional<std::int64_t>(std::string_view key, std::span<std::byte> dst, std::size_t call_index)>;
@@ -356,6 +358,7 @@ class PluginRuntime {
 // Configuration passed to `PluginHost::FromFile()` / `FromBytes()` / `FromWat()` and `SessionState`.
 struct PluginHostOptions {
     ClockFn clock;                                                             // Optional custom clock for `SessionState::NowMs()`.
+    RandomU64Fn random_u64;                                                    // Optional custom entropy provider for `SessionState::RandomU64()`.
     std::map<std::string, std::vector<std::byte>, std::less<>> initial_state;  // Initial raw KV entries merged into `SessionState`.
     HostHooks hooks;                                                           // Optional protocol interception hooks.
     std::shared_ptr<PluginRuntime> runtime;  // Shared runtime to reuse; if null, creates one from `runtime_options`.
@@ -504,6 +507,8 @@ class HostServices {
     virtual auto Log(LogLevel level, std::string_view message) -> void;
     // Returns current wall-clock time in Unix epoch milliseconds. Default uses `std::chrono::system_clock`.
     [[nodiscard]] virtual auto NowMs() -> std::int64_t;
+    // Returns 64 bits of cryptographically secure random entropy. Default uses OS CSPRNG.
+    [[nodiscard]] virtual auto RandomU64() -> std::expected<std::uint64_t, HostError>;
     // Returns non-owning pointer to `RecordServices` for this call, or `nullptr` if record ops are unsupported.
     [[nodiscard]] virtual auto Record() noexcept -> RecordServices*;
     // Returns non-owning pointer to `StreamServices` for this call, or `nullptr` if stream ops are unsupported.
@@ -550,6 +555,8 @@ class SessionState : public HostServices, private detail::CallProtocolObserver {
     auto Log(LogLevel level, std::string_view message) -> void override;
     // Returns `clock_()` if installed, otherwise `std::chrono::system_clock` Unix epoch milliseconds.
     [[nodiscard]] auto NowMs() -> std::int64_t override;
+    // Returns `random_u64_()` if installed, otherwise OS CSPRNG entropy.
+    [[nodiscard]] auto RandomU64() -> std::expected<std::uint64_t, HostError> override;
 
     // Returns a non-owning view of captured log records (invalidated by subsequent `Log()` or `ClearLogs()`).
     [[nodiscard]] auto Logs() const noexcept -> std::span<const HostLogRecord>;
@@ -571,6 +578,11 @@ class SessionState : public HostServices, private detail::CallProtocolObserver {
     auto SetClock(ClockFn clock) -> void;
     // Returns read-only reference to the installed clock function.
     [[nodiscard]] auto Clock() const noexcept -> const ClockFn&;
+
+    // Installs or clears (`nullptr`) the custom entropy provider.
+    auto SetRandomU64(RandomU64Fn random_u64) -> void;
+    // Returns read-only reference to the installed entropy provider.
+    [[nodiscard]] auto RandomU64Provider() const noexcept -> const RandomU64Fn&;
 
     // Replaces all protocol interception hooks.
     auto SetHooks(HostHooks hooks) -> void;
@@ -607,6 +619,7 @@ class SessionState : public HostServices, private detail::CallProtocolObserver {
     std::vector<HostLogRecord> logs_;
     HostHooks hooks_;
     ClockFn clock_;
+    RandomU64Fn random_u64_;
     SessionQuotas quotas_;
     std::optional<std::string> last_error_;
     std::size_t log_bytes_ = 0U;
@@ -687,6 +700,7 @@ class PluginHost {
     [[nodiscard]] auto StateBytes() const noexcept -> std::size_t;
 
     auto SetClock(ClockFn clock) -> void;
+    auto SetRandomU64(RandomU64Fn random_u64) -> void;
     auto SetHooks(HostHooks hooks) -> void;
     auto ClearHooks() noexcept -> void;
 

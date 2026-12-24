@@ -17,6 +17,9 @@ extern auto ImportHostLog(std::int32_t level, const char* msg_ptr, std::size_t m
 [[clang::import_module("host"), clang::import_name("now_ms")]]
 extern auto ImportHostNowMs() noexcept -> std::int64_t;
 
+[[clang::import_module("host"), clang::import_name("random_u64")]]
+extern auto ImportHostRandomU64(std::uint64_t* out_ptr) noexcept -> std::int32_t;
+
 [[clang::import_module("host"), clang::import_name("state_get")]]
 extern auto ImportHostStateGet(const char* key_ptr, std::size_t key_len, std::byte* dst_ptr, std::size_t dst_cap) noexcept -> std::int64_t;
 
@@ -101,6 +104,15 @@ auto WasmHost::Log(LogLevel level, std::string_view message) noexcept -> void {
 }
 
 auto WasmHost::NowMs() noexcept -> std::expected<std::int64_t, HostError> { return ValidateNowMsResponse(host_imports::ImportHostNowMs()); }
+
+auto WasmHost::RandomU64() noexcept -> std::expected<std::uint64_t, HostError> {
+    std::uint64_t value = 0ULL;
+    const auto status = ValidateHostStatus(host_imports::ImportHostRandomU64(&value));
+    if (!status.has_value()) {
+        return std::unexpected(status.error());
+    }
+    return value;
+}
 
 auto WasmHost::StateGetRaw(std::string_view key, std::span<std::byte> dst) noexcept -> std::int64_t {
     return host_imports::ImportHostStateGet(key.data(), key.size(), dst.data(), dst.size());

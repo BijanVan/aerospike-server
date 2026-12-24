@@ -64,12 +64,15 @@ constexpr std::uint32_t kFakeTtl = 3'600U;
 constexpr std::uint32_t kFakeSize = 512U;
 constexpr std::uint64_t kFakeLutMs = 1'700'000'001'000ULL;
 constexpr std::size_t kLargePayloadBytes = kStackProbeCapacity + 128U;
+constexpr std::uint64_t kFakeRandom = 0xFEDC'BA98'7654'3210ULL;
 
 class FakeRecordHost {
    public:
     auto Log(LogLevel /*level*/, std::string_view message) noexcept -> void { logs.emplace_back(message); }
 
     [[nodiscard]] static auto NowMs() noexcept -> std::expected<std::int64_t, HostError> { return kFakeNowMs; }
+
+    [[nodiscard]] static auto RandomU64() noexcept -> std::expected<std::uint64_t, HostError> { return kFakeRandom; }
 
     [[nodiscard]] auto SetResultRaw(std::span<const std::byte> payload) noexcept -> std::expected<void, HostError> {
         result_bytes.assign(payload.begin(), payload.end());

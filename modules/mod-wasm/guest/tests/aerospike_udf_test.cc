@@ -43,12 +43,15 @@ constexpr std::uint16_t kSampleGen = 5U;
 constexpr std::uint32_t kSampleTtl = 900U;
 constexpr std::uint32_t kSampleSize = 128U;
 constexpr std::uint64_t kSampleLutMs = 1'700'000'100'000ULL;
+constexpr std::uint64_t kSampleRandom = 0x0123'4567'89AB'CDEFULL;
 
 class MockRecordHost {
    public:
     auto Log(LogLevel level, std::string_view message) noexcept -> void { logs.emplace_back(level, std::string{message}); }
 
     [[nodiscard]] static auto NowMs() noexcept -> std::expected<std::int64_t, HostError> { return kSampleNowMs; }
+
+    [[nodiscard]] static auto RandomU64() noexcept -> std::expected<std::uint64_t, HostError> { return kSampleRandom; }
 
     [[nodiscard]] auto SetResultRaw(std::span<const std::byte> payload) noexcept -> std::expected<void, HostError> {
         result_bytes.assign(payload.begin(), payload.end());

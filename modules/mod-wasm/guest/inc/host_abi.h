@@ -89,11 +89,12 @@ class ProbedBuffer {
     bool using_heap_ = false;
 };
 
-// Minimal host bridge required by every UDF entry (logging, host clock, result/error channels).
+// Minimal host bridge required by every UDF entry (logging, host clock, CSPRNG entropy, result/error channels).
 template <typename Host>
 concept HostBridge = requires(Host& host, LogLevel level, std::string_view msg, std::span<const std::byte> payload) {
     { host.Log(level, msg) } noexcept -> std::same_as<void>;
     { host.NowMs() } noexcept -> std::same_as<std::expected<std::int64_t, HostError>>;
+    { host.RandomU64() } noexcept -> std::same_as<std::expected<std::uint64_t, HostError>>;
     { host.SetResultRaw(payload) } noexcept -> std::same_as<std::expected<void, HostError>>;
     { host.SetError(msg) } noexcept -> std::same_as<std::expected<void, HostError>>;
 };
@@ -545,6 +546,10 @@ class WasmHost {
     // `host.now_ms`: returns host wall-clock milliseconds since the Unix epoch (`kTimeout` if the
     // call deadline expired, `kInvalidResponse` if the host returned a negative non-error code).
     [[nodiscard]] static auto NowMs() noexcept -> std::expected<std::int64_t, HostError>;
+
+    // `host.random_u64`: returns 64 bits of host OS CSPRNG entropy (`kTimeout` on deadline expiry,
+    // `kInternal` if host entropy generation failed).
+    [[nodiscard]] static auto RandomU64() noexcept -> std::expected<std::uint64_t, HostError>;
 
     // `host.state_get`: probed read of per-session scratch state into `dst`. Requires non-empty
     // valid UTF-8 `key` (`<= kMaxStateKeyBytes` = 4096 B). Fails with `kInvalidArgument`,

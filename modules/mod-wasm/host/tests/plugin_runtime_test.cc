@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -1541,4 +1542,109 @@ TEST_CASE("StreamServices enforces read-only guards, cursor validity, EOS latch,
     const auto import_trap_res = worker.Call(CallTarget{.module = "alloc_import_trap", .entry = "noop"}, big_args, trap_alloc_backend);
     REQUIRE(!import_trap_res.has_value());
     CHECK(import_trap_res.error().kind == PluginCallErrorKind::kTrap);
+}
+
+TEST_CASE("Host random_u64 delivers CSPRNG entropy, custom providers, and bounds validation", "[mod_wasm][runtime][random]") {
+    const std::string_view random_wat = R"wat(
+        (module
+          (import "host" "log" (func $log (param i32 i32 i32)))
+          (import "host" "random_u64" (func $random_u64 (param i32) (result i32)))
+          (import "host" "result_set" (func $result_set (param i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 512) "ok_timeout_untouched")
+          (data (i32.const 544) "bad_rc_or_modified")
+          (func (export "_initialize"))
+          (func (export "abi_version") (result i32) (i32.const 1))
+          (func (export "alloc") (param i32 i32) (result i32) (i32.const 1024))
+          (func (export "dealloc") (param i32))
+          (func (export "draw") (param i32 i32) (result i32)
+            (local $rc i32)
+            (local.set $rc (call $random_u64 (i32.const 128)))
+            (if (i32.ne (local.get $rc) (i32.const 0))
+              (then
+                (i32.store8 (i32.const 0) (i32.const 1))
+                (i64.store align=1 (i32.const 1) (i64.extend_i32_s (local.get $rc)))
+                (drop (call $result_set (i32.const 0) (i32.const 9)))
+                (return (i32.const 0))))
+            (i32.store8 (i32.const 0) (i32.const 5))
+            (i32.store align=1 (i32.const 1) (i32.const 8))
+            (i64.store align=1 (i32.const 5) (i64.load (i32.const 128)))
+            (drop (call $result_set (i32.const 0) (i32.const 13)))
+            (i32.const 0)
+          )
+          (func (export "oob") (param i32 i32) (result i32)
+            (local $rc i32)
+            (local.set $rc (call $random_u64 (i32.const 65532)))
+            (i32.store8 (i32.const 0) (i32.const 1))
+            (i64.store align=1 (i32.const 1) (i64.extend_i32_s (local.get $rc)))
+            (drop (call $result_set (i32.const 0) (i32.const 9)))
+            (i32.const 0)
+          )
+          (func (export "timeout_probe") (param i32 i32) (result i32)
+            (local $rc i32)
+            (i64.store (i32.const 256) (i64.const -6510615555426900571))
+            (local.set $rc (call $random_u64 (i32.const 256)))
+            (if (i32.and
+                  (i32.eq (local.get $rc) (i32.const -8))
+                  (i64.eq (i64.load (i32.const 256)) (i64.const -6510615555426900571)))
+              (then (call $log (i32.const 1) (i32.const 512) (i32.const 20)))
+              (else (call $log (i32.const 1) (i32.const 544) (i32.const 18))))
+            (i32.const 0)
+          )
+        )
+    )wat";
+
+    auto runtime = PluginRuntime::Create();
+    REQUIRE(runtime.has_value());
+    REQUIRE((*runtime)->PublishWat("random_mod", WatSource{.text = random_wat}, ModuleContract::DiscoverAll()).has_value());
+
+    auto worker = PluginWorker::Create(*runtime);
+    REQUIRE(worker.has_value());
+
+    aerospike::wasm::SessionState session;
+    const ValueList empty_args;
+    const auto first = worker->Call(CallTarget{.module = "random_mod", .entry = "draw"}, empty_args, session);
+    const auto second = worker->Call(CallTarget{.module = "random_mod", .entry = "draw"}, empty_args, session);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    REQUIRE(first->AsBlob() != nullptr);
+    REQUIRE(second->AsBlob() != nullptr);
+    CHECK(first->AsBlob()->size() == sizeof(std::uint64_t));
+    CHECK(*first->AsBlob() != *second->AsBlob());
+
+    static constexpr std::uint64_t kInjectedEntropy = 0x1122'3344'5566'7788ULL;
+    session.SetRandomU64([] -> std::expected<std::uint64_t, HostError> { return kInjectedEntropy; });
+    const auto injected = worker->Call(CallTarget{.module = "random_mod", .entry = "draw"}, empty_args, session);
+    REQUIRE(injected.has_value());
+    REQUIRE(injected->AsBlob() != nullptr);
+    REQUIRE(injected->AsBlob()->size() == sizeof(std::uint64_t));
+    std::uint64_t decoded = 0ULL;
+    std::memcpy(&decoded, injected->AsBlob()->data(), sizeof(decoded));
+    CHECK(decoded == kInjectedEntropy);
+
+    session.SetRandomU64([] -> std::expected<std::uint64_t, HostError> { return std::unexpected(HostError::kInternal); });
+    const auto failed = worker->Call(CallTarget{.module = "random_mod", .entry = "draw"}, empty_args, session);
+    REQUIRE(failed.has_value());
+    REQUIRE(failed->AsInt64() != nullptr);
+    CHECK(*failed->AsInt64() == static_cast<std::int64_t>(aerospike::wasm::ToWireCode(HostError::kInternal)));
+
+    const auto oob = worker->Call(CallTarget{.module = "random_mod", .entry = "oob"}, empty_args, session);
+    REQUIRE(oob.has_value());
+    REQUIRE(oob->AsInt64() != nullptr);
+    CHECK(*oob->AsInt64() == static_cast<std::int64_t>(aerospike::wasm::ToWireCode(HostError::kInvalidArgument)));
+
+    // Post-provider deadline expiry must return kTimeout immediately without writing guest memory.
+    constexpr auto short_timeout = std::chrono::milliseconds{20};
+    constexpr auto slow_provider_sleep = std::chrono::milliseconds{40};
+    session.ClearLogs();
+    session.SetRandomU64([slow_provider_sleep] -> std::expected<std::uint64_t, HostError> {
+        std::this_thread::sleep_for(slow_provider_sleep);
+        return kInjectedEntropy;
+    });
+    const auto timed_out = worker->Call(CallTarget{.module = "random_mod", .entry = "timeout_probe"}, empty_args, session,
+                                        CallOptions{.deadline = std::nullopt, .timeout = short_timeout});
+    REQUIRE(!timed_out.has_value());
+    CHECK(timed_out.error().kind == PluginCallErrorKind::kTimeout);
+    REQUIRE(session.Logs().size() == 1U);
+    CHECK(session.Logs().front().message == "ok_timeout_untouched");
 }

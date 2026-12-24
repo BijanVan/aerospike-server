@@ -1,5 +1,16 @@
 #include "plugin_host.h"
 
+#ifdef __linux__
+#include <sys/random.h>
+#include <sys/types.h>
+
+#include <cerrno>
+#elifdef __APPLE__
+#include <cstdlib>
+#else
+#include <random>
+#endif
+
 #include <wasm.h>
 #include <wasmtime/error.h>
 #include <wasmtime/instance.h>
@@ -142,6 +153,42 @@ constexpr std::array<std::string_view, 5U> kReservedAbiExports{
 [[nodiscard]] auto SystemNowMs() noexcept -> std::int64_t {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+[[nodiscard]] auto SystemRandomU64() noexcept -> std::expected<std::uint64_t, HostError> {
+    std::array<std::byte, sizeof(std::uint64_t)> buf{};
+#ifdef __linux__
+    std::size_t filled = 0U;
+    while (filled < buf.size()) {
+        const auto remaining = std::span<std::byte>{buf}.subspan(filled);
+        const ssize_t count = ::getrandom(remaining.data(), remaining.size(), 0U);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(HostError::kInternal);
+        }
+        if (count == 0) {
+            return std::unexpected(HostError::kInternal);
+        }
+        filled += static_cast<std::size_t>(count);
+    }
+#elifdef __APPLE__
+    ::arc4random_buf(buf.data(), buf.size());
+#else
+    try {
+        std::random_device rd;
+        const std::uint32_t lo = rd();
+        const std::uint32_t hi = rd();
+        const std::uint64_t combined = (static_cast<std::uint64_t>(hi) << 32U) | static_cast<std::uint64_t>(lo);
+        std::memcpy(buf.data(), &combined, sizeof(combined));
+    } catch (...) {
+        return std::unexpected(HostError::kInternal);
+    }
+#endif
+    std::uint64_t result = 0ULL;
+    std::memcpy(&result, buf.data(), sizeof(result));
+    return result;
 }
 
 [[nodiscard]] auto GetInstanceMemory(wasmtime::Store& store, wasmtime::Instance& instance)
@@ -420,6 +467,7 @@ class ServicesBindGuard {
 enum class HostImportId : std::uint8_t {
     kLog,
     kNowMs,
+    kRandomU64,
     kStateGet,
     kStateSet,
     kResultSet,
@@ -453,6 +501,8 @@ enum class HostImportId : std::uint8_t {
             return "log";
         case HostImportId::kNowMs:
             return "now_ms";
+        case HostImportId::kRandomU64:
+            return "random_u64";
         case HostImportId::kStateGet:
             return "state_get";
         case HostImportId::kStateSet:
@@ -555,6 +605,33 @@ auto HandleHostNowMs(StoreState& state, const wasmtime::Caller& caller, std::tup
         return static_cast<std::int64_t>(ToWireCode(HostError::kTimeout));
     }
     return state.services->NowMs();
+}
+
+auto HandleHostRandomU64(StoreState& state, wasmtime::Caller& caller, std::tuple<std::uint32_t> args)
+    -> wasmtime::Result<std::int32_t, wasmtime::Trap> {
+    if (!state.memory.has_value()) {
+        return ToWireCode(HostError::kInternal);
+    }
+    if (CheckCallTimedOut(state)) {
+        return ToWireCode(HostError::kTimeout);
+    }
+    const auto [out_ptr] = args;
+    const auto dst_slice = SliceGuestMemory(state.memory->data(caller), GuestSlice{.ptr = out_ptr, .len = sizeof(std::uint64_t)});
+    if (!dst_slice.has_value()) {
+        return ToWireCode(HostError::kInvalidArgument);
+    }
+    const auto value = state.services->RandomU64();
+    if (!value.has_value()) {
+        if (value.error() == HostError::kTimeout) {
+            state.timed_out = true;
+        }
+        return ToWireCode(SanitizeHostError(value.error()));
+    }
+    if (CheckCallTimedOut(state)) {
+        return ToWireCode(HostError::kTimeout);
+    }
+    std::memcpy(dst_slice->data(), &(*value), sizeof(std::uint64_t));
+    return std::int32_t{0};
 }
 
 auto HandleHostStateGet(StoreState& state, wasmtime::Caller& caller,
@@ -2274,6 +2351,9 @@ auto RegisterHostImports(wasmtime::Linker& linker) -> std::expected<void, HostIn
     if (const auto res = RegisterHostImport<&HandleHostNowMs, HostImportId::kNowMs>(linker); !res.has_value()) {
         return res;
     }
+    if (const auto res = RegisterHostImport<&HandleHostRandomU64, HostImportId::kRandomU64>(linker); !res.has_value()) {
+        return res;
+    }
     if (const auto res = RegisterHostImport<&HandleHostStateGet, HostImportId::kStateGet>(linker); !res.has_value()) {
         return res;
     }
@@ -2332,6 +2412,8 @@ auto HostServices::Log(LogLevel /*level*/, std::string_view /*message*/) -> void
 
 auto HostServices::NowMs() -> std::int64_t { return SystemNowMs(); }
 
+auto HostServices::RandomU64() -> std::expected<std::uint64_t, HostError> { return SystemRandomU64(); }
+
 auto HostServices::Record() noexcept -> RecordServices* { return nullptr; }
 
 auto HostServices::Stream() noexcept -> StreamServices* { return nullptr; }
@@ -2339,7 +2421,10 @@ auto HostServices::Stream() noexcept -> StreamServices* { return nullptr; }
 auto HostServices::DeadlineExpired() const noexcept -> bool { return false; }
 
 SessionState::SessionState(PluginHostOptions options)
-    : hooks_(std::move(options.hooks)), clock_(std::move(options.clock)), quotas_(options.quotas) {
+    : hooks_(std::move(options.hooks)),
+      clock_(std::move(options.clock)),
+      random_u64_(std::move(options.random_u64)),
+      quotas_(options.quotas) {
     kv_store_.merge(options.initial_state);
     for (const auto& [key, payload] : kv_store_) {
         state_bytes_ += key.size() + payload.size();
@@ -2426,6 +2511,9 @@ auto SessionState::Log(LogLevel level, std::string_view message) -> void {
 }
 
 auto SessionState::NowMs() -> std::int64_t { return clock_ ? clock_() : SystemNowMs(); }
+
+auto SessionState::RandomU64() -> std::expected<std::uint64_t, HostError> { return random_u64_ ? random_u64_() : SystemRandomU64(); }
+
 auto SessionState::OnClearDiagnostic() noexcept -> void { last_error_.reset(); }
 
 auto SessionState::OnStateGetRaw(std::string_view key, std::span<std::byte> dst, std::size_t call_index) -> std::optional<std::int64_t> {
@@ -2496,6 +2584,8 @@ auto SessionState::StateEntryCount() const noexcept -> std::size_t { return kv_s
 auto SessionState::StateBytes() const noexcept -> std::size_t { return state_bytes_; }
 auto SessionState::SetClock(ClockFn clock) -> void { clock_ = std::move(clock); }
 auto SessionState::Clock() const noexcept -> const ClockFn& { return clock_; }
+auto SessionState::SetRandomU64(RandomU64Fn random_u64) -> void { random_u64_ = std::move(random_u64); }
+auto SessionState::RandomU64Provider() const noexcept -> const RandomU64Fn& { return random_u64_; }
 auto SessionState::SetHooks(HostHooks hooks) -> void { hooks_ = std::move(hooks); }
 auto SessionState::ClearHooks() noexcept -> void { hooks_ = HostHooks{}; }
 auto SessionState::Hooks() const noexcept -> const HostHooks& { return hooks_; }
@@ -2884,6 +2974,7 @@ auto PluginHost::ClearLogs() noexcept -> void { impl_->Session().ClearLogs(); }
 auto PluginHost::StateEntryCount() const noexcept -> std::size_t { return impl_->Session().StateEntryCount(); }
 auto PluginHost::StateBytes() const noexcept -> std::size_t { return impl_->Session().StateBytes(); }
 auto PluginHost::SetClock(ClockFn clock) -> void { impl_->Session().SetClock(std::move(clock)); }
+auto PluginHost::SetRandomU64(RandomU64Fn random_u64) -> void { impl_->Session().SetRandomU64(std::move(random_u64)); }
 auto PluginHost::SetHooks(HostHooks hooks) -> void { impl_->Session().SetHooks(std::move(hooks)); }
 auto PluginHost::ClearHooks() noexcept -> void { impl_->Session().ClearHooks(); }
 

@@ -344,6 +344,9 @@ class BasicContext {
     // Queries host wall-clock Unix epoch milliseconds via `ReadNowMs()` (see `WasmHost::NowMs()`).
     [[nodiscard]] auto NowMs() const noexcept -> std::expected<std::int64_t, HostError> { return ReadNowMs(host_); }
 
+    // Queries 64 bits of host OS CSPRNG entropy (see `WasmHost::RandomU64()`).
+    [[nodiscard]] auto RandomU64() const noexcept -> std::expected<std::uint64_t, HostError> { return host_.RandomU64(); }
+
    private:
     Host& host_;
 };
@@ -462,6 +465,9 @@ class BasicStreamContext {
 
     // Queries host wall-clock Unix epoch milliseconds via `ReadNowMs()` (see `WasmHost::NowMs()`).
     [[nodiscard]] auto NowMs() const noexcept -> std::expected<std::int64_t, HostError> { return ReadNowMs(host_); }
+
+    // Queries 64 bits of host OS CSPRNG entropy (see `WasmHost::RandomU64()`).
+    [[nodiscard]] auto RandomU64() const noexcept -> std::expected<std::uint64_t, HostError> { return host_.RandomU64(); }
 
    private:
     Host& host_;
